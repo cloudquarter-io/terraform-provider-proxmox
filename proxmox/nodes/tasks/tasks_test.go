@@ -7,10 +7,13 @@
 package tasks
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -255,4 +258,86 @@ func TestWaitForTask_FailedTaskWithWarningsDoesNotDuplicateWarnLines(t *testing.
 	assert.True(t, result.HasWarnings(), "result should carry warning lines from the task log")
 	require.Len(t, result.Warnings(), 1)
 	assert.Contains(t, result.Warnings()[0], "disk is nearly full")
+}
+
+// dropConnection closes the request's connection without an HTTP response, as a client sees it when the
+// endpoint cannot be reached.
+func dropConnection(t *testing.T, w http.ResponseWriter) {
+	t.Helper()
+
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		t.Error("response writer cannot be hijacked")
+		return
+	}
+
+	conn, _, err := hijacker.Hijack()
+	if err != nil {
+		t.Errorf("hijack: %v", err)
+		return
+	}
+
+	_ = conn.Close()
+}
+
+// TestWaitForTask_SurvivesStatusPollsWithoutResponse verifies that a task is still waited for when its status
+// cannot be polled for a while: the task runs in PVE whether the client reaches the API or not.
+func TestWaitForTask_SurvivesStatusPollsWithoutResponse(t *testing.T) {
+	t.Parallel()
+
+	// One more than the attempts a single GET makes on its own, so the wait itself has to poll again.
+	const unanswered = 4
+
+	var polls atomic.Int32
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/"+testUPID+"/status", func(w http.ResponseWriter, r *http.Request) {
+		if polls.Add(1) <= unanswered {
+			dropConnection(t, w)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		writeJSON(w, map[string]any{
+			"data": map[string]any{
+				"status":     "stopped",
+				"exitstatus": "OK",
+			},
+		})
+	})
+
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+
+	client := newTestClient(t, server.URL)
+
+	result := client.WaitForTask(t.Context(), testUPID)
+	require.NoError(t, result.Err(), "a status poll without a response must not fail the wait")
+	assert.Greater(t, polls.Load(), int32(unanswered))
+}
+
+// TestWaitForTask_TimeoutNamesTheFailedStatusPoll verifies that a wait that times out while its status polls
+// get no response says so, and does not read as a task that was still running.
+func TestWaitForTask_TimeoutNamesTheFailedStatusPoll(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/"+testUPID+"/status", func(w http.ResponseWriter, r *http.Request) {
+		dropConnection(t, w)
+	})
+
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+
+	client := newTestClient(t, server.URL)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+
+	result := client.WaitForTask(ctx, testUPID)
+	require.Error(t, result.Err())
+	assert.Contains(t, result.Err().Error(), "timeout while waiting for task")
+	assert.Contains(t, result.Err().Error(), "its last status poll failed")
 }

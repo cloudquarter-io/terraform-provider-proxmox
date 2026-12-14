@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -183,6 +184,9 @@ func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitO
 		opt.apply(options)
 	}
 
+	// pollErr is why the last status poll got no HTTP response, nil when it got one.
+	var pollErr error
+
 	status, err := retrylib.NewWithData[*GetTaskStatusResponseData](
 		retrylib.Context(ctx),
 		retrylib.RetryIf(func(err error) bool {
@@ -199,6 +203,12 @@ func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitO
 				}
 			}
 
+			// A poll that got no HTTP response (a failed lookup, a refused or reset connection) says nothing
+			// about the task, which keeps running in PVE. Poll again until the context ends.
+			if _, ok := errors.AsType[*url.Error](err); ok {
+				return true
+			}
+
 			return errors.Is(err, errStillRunning)
 		}),
 		retrylib.LastErrorOnly(true),
@@ -208,6 +218,15 @@ func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitO
 	).Do(
 		func() (*GetTaskStatusResponseData, error) {
 			status, err := c.GetTaskStatus(ctx, upid)
+
+			// A poll the context cut short says nothing about the polls before it.
+			if ctx.Err() == nil {
+				pollErr = nil
+				if _, ok := errors.AsType[*url.Error](err); ok {
+					pollErr = err
+				}
+			}
+
 			if err != nil {
 				return nil, err
 			}
@@ -220,6 +239,10 @@ func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitO
 		},
 	)
 	if errors.Is(err, context.DeadlineExceeded) {
+		if pollErr != nil {
+			return TaskFailed(fmt.Errorf("timeout while waiting for task %q to complete, its last status poll failed: %w", upid, pollErr))
+		}
+
 		return TaskFailed(fmt.Errorf("timeout while waiting for task %q to complete", upid))
 	}
 
