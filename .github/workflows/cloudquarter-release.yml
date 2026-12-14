@@ -1,0 +1,67 @@
+# Builds this fork's provider and attaches it to a GitHub release when a
+# cq-v<upstream version>-<n> tag is pushed. The assets carry the upstream
+# version's names, so a build that downloads the upstream release can take this
+# one by changing only the URL it downloads from. The upstream release workflows
+# run on v* tags with the upstream's own credentials and do not run here.
+name: cloudquarter release
+
+on:
+  push:
+    tags:
+      - "cq-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cloudquarter-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: "go.mod"
+          cache-dependency-path: "**/*.sum"
+
+      - name: Test
+        run: go test ./proxmox/... ./proxmoxtf/... ./utils/...
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          # cq-v0.126.0-1 -> upstream version 0.126.0, fork revision 1
+          rest="${GITHUB_REF_NAME#cq-v}"
+          version="${rest%-*}"
+          revision="${rest##*-}"
+          name=terraform-provider-proxmox
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            work="$(mktemp -d)"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X main.version=${version}+cq.${revision}" \
+              -o "$work/${name}_v${version}" .
+            cp LICENSE "$work/"
+            (cd "$work" && zip -q "$GITHUB_WORKSPACE/dist/${name}_${version}_linux_${arch}.zip" "${name}_v${version}" LICENSE)
+          done
+          (cd dist && sha256sum ./*.zip | sed 's|\./||' > "${name}_${version}_SHA256SUMS")
+          cat "dist/${name}_${version}_SHA256SUMS"
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rest="${GITHUB_REF_NAME#cq-v}"
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --prerelease \
+            --notes "bpg/terraform-provider-proxmox ${rest%-*} with this fork's changes (branch cloudquarter). Not published to the Terraform registry."
