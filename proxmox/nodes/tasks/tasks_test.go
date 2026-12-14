@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -394,8 +395,8 @@ func TestWaitForTask_TimeoutOfARunningTaskNamesNoFailedPoll(t *testing.T) {
 	assert.NotContains(t, result.Err().Error(), "its last status poll failed")
 }
 
-// TestWaitForTask_HTTPErrorEndsTheWait verifies that a status poll PVE answers with an error still ends the wait
-// at once: only a poll without a response is repeated.
+// TestWaitForTask_HTTPErrorEndsTheWait verifies that a status poll a PVE node answers with an error still ends the
+// wait at once: only a poll no node answered is repeated.
 func TestWaitForTask_HTTPErrorEndsTheWait(t *testing.T) {
 	t.Parallel()
 
@@ -417,4 +418,84 @@ func TestWaitForTask_HTTPErrorEndsTheWait(t *testing.T) {
 	require.Error(t, result.Err())
 	assert.Contains(t, result.Err().Error(), "error while waiting for task")
 	assert.Equal(t, int32(1), requests.Load(), "a poll that PVE answered must not be repeated")
+}
+
+// noNodeAnswered lists the answers of a proxy that could not reach the PVE node: pveproxy's own, and those of a proxy
+// in front of PVE.
+var noNodeAnswered = []int{
+	http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 595, 596, 597,
+}
+
+// TestWaitForTask_SurvivesStatusPollsNoNodeAnswered verifies that a task is still waited for while its status polls
+// are answered by a proxy that could not reach the node, as pveproxy answers 596 when its node's daemon does not.
+func TestWaitForTask_SurvivesStatusPollsNoNodeAnswered(t *testing.T) {
+	t.Parallel()
+
+	for _, code := range noNodeAnswered {
+		t.Run(http.StatusText(code)+strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+
+			const unanswered = 2
+
+			var polls atomic.Int32
+
+			mux := http.NewServeMux()
+
+			mux.HandleFunc("GET /api2/json/nodes/pve/tasks/"+testUPID+"/status", func(w http.ResponseWriter, r *http.Request) {
+				if polls.Add(1) <= unanswered {
+					http.Error(w, "no node answered", code)
+					return
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				writeJSON(w, map[string]any{
+					"data": map[string]any{
+						"status":     "stopped",
+						"exitstatus": "OK",
+					},
+				})
+			})
+
+			server := httptest.NewTLSServer(mux)
+			defer server.Close()
+
+			client := newTestClient(t, server.URL)
+
+			result := client.WaitForTask(t.Context(), testUPID)
+			require.NoError(t, result.Err(), "a status poll no node answered must not fail the wait")
+			assert.Equal(t, int32(unanswered+1), polls.Load())
+		})
+	}
+}
+
+// TestWaitForTask_TimeoutNamesAPollNoNodeAnswered verifies that a wait that times out while a proxy answers its
+// status polls for an unreachable node says so.
+func TestWaitForTask_TimeoutNamesAPollNoNodeAnswered(t *testing.T) {
+	t.Parallel()
+
+	ctx, expire := context.WithCancelCause(t.Context())
+	defer expire(nil)
+
+	var requests atomic.Int32
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/"+testUPID+"/status", func(w http.ResponseWriter, r *http.Request) {
+		// The second poll is the last: the deadline arrives with it.
+		if requests.Add(1) > 1 {
+			expire(context.DeadlineExceeded)
+		}
+
+		http.Error(w, "no node answered", 596)
+	})
+
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+
+	client := newTestClient(t, server.URL)
+
+	result := client.WaitForTask(ctx, testUPID)
+	require.Error(t, result.Err())
+	assert.Contains(t, result.Err().Error(), "timeout while waiting for task")
+	assert.Contains(t, result.Err().Error(), "its last status poll failed")
 }
