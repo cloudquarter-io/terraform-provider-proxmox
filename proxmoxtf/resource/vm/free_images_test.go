@@ -45,8 +45,9 @@ type freeTestVolume struct {
 	ctime int64 // 0: the storage reports none
 }
 
-// fakePVE serves node pve with VM 100, datastore nfs, the cluster's HA and replication state, and a destroy of VM 100.
-// Removals and the destroy succeed, and each is recorded in order.
+// fakePVE serves node pve with VM 100, datastore nfs, the cluster's HA and replication state and VMID check, a destroy
+// of VM 100, and a clone of VM 9000 and a create, which it refuses. Each removal, destroy, clone and create is recorded
+// in order.
 type fakePVE struct {
 	mu          sync.Mutex
 	config      map[string]any // nil: no VM 100
@@ -54,8 +55,14 @@ type fakePVE struct {
 	replicated  bool
 	refuseFree  bool
 	volumes     map[string]freeTestVolume
-	removed     []string // volume IDs, and "destroy" for the destroy, in order
+	removed     []string // volume IDs, and "destroy", "clone" or "create" for a VM destroyed or made, in order
 	isoListings int
+	// heldFrom, when above 0, is the check of the VMID from which PVE finds it held while no VM 100 is configured on
+	// pve, as it does for a VM elsewhere in the cluster that the token cannot see.
+	heldFrom int
+	checks   int
+	// source is the config of VM 9000 on pve, the source of a clone.
+	source map[string]any
 }
 
 func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
@@ -104,6 +111,21 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, data)
 	})
 
+	mux.HandleFunc("GET /api2/json/cluster/nextid", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		f.checks++
+
+		vmID := r.URL.Query().Get("vmid")
+		if f.config != nil || (f.heldFrom > 0 && f.checks >= f.heldFrom) {
+			http.Error(w, "VM "+vmID+" already exists", http.StatusBadRequest)
+			return
+		}
+
+		writeData(w, vmID)
+	})
+
 	mux.HandleFunc("GET /api2/json/nodes/pve/time", func(w http.ResponseWriter, _ *http.Request) {
 		writeData(w, map[string]any{"time": freeTestNow, "localtime": freeTestNow, "timezone": "UTC"})
 	})
@@ -138,7 +160,8 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
-		data := []map[string]any{}
+		data := make([]map[string]any, 0, len(f.volumes))
+
 		for _, volumeID := range slices.Sorted(maps.Keys(f.volumes)) {
 			entry := map[string]any{"volid": volumeID, "vmid": f.volumes[volumeID].vmID, "content": "images"}
 			if f.volumes[volumeID].ctime != 0 {
@@ -163,6 +186,29 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		f.mu.Unlock()
 
 		writeData(w, nil)
+	})
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/qemu/9000/config", func(w http.ResponseWriter, _ *http.Request) {
+		writeData(w, f.source)
+	})
+
+	// A clone or create is recorded and refused, which ends the VM's creation there.
+	for pattern, made := range map[string]string{
+		"POST /api2/json/nodes/pve/qemu/9000/clone": "clone",
+		"POST /api2/json/nodes/pve/qemu":            "create",
+	} {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) {
+			f.mu.Lock()
+			f.removed = append(f.removed, made)
+			f.mu.Unlock()
+
+			http.Error(w, "refused by the test", http.StatusBadRequest)
+		})
+	}
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		t.Logf("fake PVE does not serve %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
 	})
 
 	const destroyUPID = "UPID:pve:00001234:00005678:6B200000:qmdestroy:100:root@pam:"
@@ -336,34 +382,57 @@ func TestVMFreeLeftoverCloudInit(t *testing.T) {
 	}
 }
 
-// TestVMFreeOrphanImagesBeforeCreate verifies that, when no VM holds the VMID, its images older than the check are
-// removed before the VM is made, and that newer images, images without a creation time and another VM's are kept;
-// and that nothing is removed while a VM holds the VMID.
+// TestVMFreeOrphanImagesBeforeCreate verifies that, while PVE finds the VMID free, its cloud-init images older than the
+// check are removed before a VM is made on it; that its newer cloud-init images, those without a creation time, its
+// other images and another VM's are kept; and that nothing is removed once PVE finds the VMID held, also by a VM the
+// token cannot see.
 func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 	t.Parallel()
 
-	volumes := func() map[string]freeTestVolume {
-		return map[string]freeTestVolume{
-			freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600},
-			freeTestDisk:      {vmID: 100, ctime: freeTestNow + 1},
-			freeTestLeftover:  {vmID: 100},
-			freeTestOtherVM:   {vmID: 101, ctime: freeTestNow - 3600},
-		}
-	}
+	const (
+		cloudInitRaw   = "nfs:100/vm-100-cloudinit.raw"
+		cloudInitVMDK  = "nfs:100/vm-100-cloudinit.vmdk"
+		otherCloudInit = "nfs:101/vm-101-cloudinit.qcow2"
+	)
 
 	tests := []struct {
 		name     string
 		config   map[string]any
+		heldFrom int
+		volumes  map[string]freeTestVolume
 		wantLeft []string
 	}{
 		{
-			name:     "the older images of a VMID no VM holds",
-			wantLeft: []string{freeTestDisk, freeTestLeftover, freeTestOtherVM},
+			name: "the older cloud-init images of a VMID PVE finds free",
+			volumes: map[string]freeTestVolume{
+				freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600},
+				cloudInitRaw:      {vmID: 100, ctime: freeTestNow + 1},
+				cloudInitVMDK:     {vmID: 100},
+				freeTestDisk:      {vmID: 100, ctime: freeTestNow - 3600},
+				otherCloudInit:    {vmID: 101, ctime: freeTestNow - 3600},
+			},
+			wantLeft: []string{cloudInitRaw, cloudInitVMDK, freeTestDisk, otherCloudInit},
 		},
 		{
 			name:     "none of a VMID a VM holds",
 			config:   map[string]any{"scsi0": freeTestDisk},
-			wantLeft: []string{freeTestCloudInit, freeTestDisk, freeTestLeftover, freeTestOtherVM},
+			volumes:  map[string]freeTestVolume{freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600}},
+			wantLeft: []string{freeTestCloudInit},
+		},
+		{
+			name:     "none of a VMID a VM the token cannot see holds",
+			heldFrom: 1,
+			volumes:  map[string]freeTestVolume{freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600}},
+			wantLeft: []string{freeTestCloudInit},
+		},
+		{
+			name:     "none once PVE finds the VMID held",
+			heldFrom: 2,
+			volumes: map[string]freeTestVolume{
+				freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600},
+				cloudInitRaw:      {vmID: 100, ctime: freeTestNow - 3600},
+			},
+			wantLeft: []string{cloudInitRaw},
 		},
 	}
 
@@ -371,7 +440,7 @@ func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			pve := &fakePVE{config: tt.config, volumes: volumes()}
+			pve := &fakePVE{config: tt.config, heldFrom: tt.heldFrom, volumes: tt.volumes}
 			client, _ := pve.serve(t)
 
 			diags := vmFreeOrphanImagesBeforeCreate(t.Context(), client, []string{"pve"}, 100, []string{"nfs"})
@@ -411,4 +480,58 @@ func TestVMDelete_RemovesImagesBeforeTheVM(t *testing.T) {
 		[]string{freeTestCloudInit, freeTestDisk, freeTestEFIDisk, freeTestLeftover},
 		slices.DeleteFunc(removals, func(r string) bool { return !strings.HasPrefix(r, "nfs:") }),
 	)
+}
+
+// TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade verifies that a clone and a custom create remove the VMID's
+// leftover cloud-init image before PVE is asked to make the VM: from the datastore of the source's cloud-init drive for
+// a clone, and from the datastore of the cloud-init drive to add for a custom create.
+func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		raw      map[string]any
+		source   map[string]any
+		wantMade string
+	}{
+		{
+			name:     "a clone",
+			raw:      map[string]any{mkClone: []any{map[string]any{mkCloneVMID: 9000}}},
+			source:   map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
+			wantMade: "clone",
+		},
+		{
+			name:     "a custom create",
+			raw:      map[string]any{mkInitialization: []any{map[string]any{mkInitializationDatastoreID: "nfs"}}},
+			wantMade: "create",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			pve := &fakePVE{
+				source: tt.source,
+				volumes: map[string]freeTestVolume{
+					freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600},
+					freeTestDisk:      {vmID: 100, ctime: freeTestNow - 3600},
+				},
+			}
+			_, apiClient := pve.serve(t)
+
+			config, err := proxmoxtf.NewProviderConfiguration(apiClient, noSSH{}, "", cluster.IDGeneratorConfig{})
+			require.NoError(t, err)
+
+			raw := map[string]any{mkNodeName: "pve", mkVMID: 100}
+			maps.Copy(raw, tt.raw)
+
+			d := schema.TestResourceDataRaw(t, VM().Schema, raw)
+
+			diags := vmCreate(t.Context(), d, config)
+			require.True(t, diags.HasError(), "the fake refuses to make the VM")
+
+			assert.Equal(t, []string{freeTestCloudInit, tt.wantMade}, pve.removals())
+		})
+	}
 }

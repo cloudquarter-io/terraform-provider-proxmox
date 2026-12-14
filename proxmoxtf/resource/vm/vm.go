@@ -3487,22 +3487,7 @@ func vmCreateCustom(ctx context.Context, d *schema.ResourceData, m any) diag.Dia
 		createBody.HookScript = &hookScript
 	}
 
-	createVolumes := []string{}
-	for _, device := range diskDeviceObjects {
-		if device != nil {
-			createVolumes = append(createVolumes, device.FileVolume)
-		}
-	}
-
-	if efiDisk != nil {
-		createVolumes = append(createVolumes, efiDisk.FileVolume)
-	}
-
-	if tpmState != nil {
-		createVolumes = append(createVolumes, tpmState.FileVolume)
-	}
-
-	diags := vmFreeOrphanImagesBeforeCreate(ctx, client, []string{nodeName}, vmID, volumeDatastores(createVolumes...))
+	diags := vmFreeOrphanImagesBeforeCreate(ctx, client, []string{nodeName}, vmID, volumeDatastores(initializationFileVolume))
 	if diags.HasError() {
 		return diags
 	}
@@ -6835,7 +6820,9 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 				}
 
 				// The update's context has no deadline: the removal is bounded by the update's timeout.
-				freeCtx, cancelFree := context.WithTimeout(ctx, time.Duration(d.Get(mkTimeoutMigrate).(int))*time.Second)
+				updateTimeoutSec := d.Get(mkTimeoutMigrate).(int)
+
+				freeCtx, cancelFree := context.WithTimeout(ctx, time.Duration(updateTimeoutSec)*time.Second)
 				er := vmFreeLeftoverCloudInit(freeCtx, vmAPI, vmID, initializationDatastoreID)
 
 				cancelFree()

@@ -22,7 +22,6 @@ import (
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
-	"github.com/bpg/terraform-provider-proxmox/proxmox/cluster"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/cluster/replications"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/storage"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/vms"
@@ -145,10 +144,10 @@ func vmFreeImagesBeforeDestroy(
 	return nil
 }
 
-// vmFreeLeftoverCloudInit removes the VM's cloud-init images on the datastore that its config no longer references,
-// before a cloud-init drive is added there: a removal of the previous drive that PVE timed out on leaves its image,
-// and the new drive cannot be created while it is there. See vms.Client.FreeImages. When it cannot, the drive is
-// added as before.
+// vmFreeLeftoverCloudInit removes, before a cloud-init drive is added to the VM on the datastore, the VM's cloud-init
+// images there that its config does not reference: a removal of the previous drive that PVE timed out on leaves its
+// image, and the new drive cannot be created while it is there. See vms.Client.FreeImages. It returns an error when
+// the VM's config cannot be read or its context ended; when a removal fails otherwise, the drive is added as before.
 func vmFreeLeftoverCloudInit(ctx context.Context, vmAPI *vms.Client, vmID int, datastoreID string) diag.Diagnostics {
 	vmConfig, err := vmAPI.GetVM(ctx)
 	if err != nil {
@@ -175,12 +174,13 @@ func vmFreeLeftoverCloudInit(ctx context.Context, vmAPI *vms.Client, vmID int, d
 	return nil
 }
 
-// vmFreeOrphanImagesBeforeCreate removes, before a VM is cloned or created onto the VMID, the images of that VMID on
-// the datastores that are older than the check that no VM holds the VMID: PVE left them behind when it timed out
-// removing them, and creating the same image fails on them. A VM made under the VMID after the check has newer
-// images, which are kept, as is an image whose storage reports no creation time. The nodes are those whose view of the
-// datastores the VM's images are created through, the first one giving the time. When it cannot, the VM is made as
-// before.
+// vmFreeOrphanImagesBeforeCreate removes, before a VM is cloned or created onto the VMID, the VMID's cloud-init images
+// on the datastores while no VM holds the VMID: PVE left them behind when it timed out removing them, and the new VM's
+// cloud-init drive cannot be created while one is there. The cloud-init image is the only one named by the VMID alone;
+// PVE gives every other new image a free name. Before each removal, PVE's cluster-wide check must find the VMID free,
+// and the image must be older than the time read before the first check, so an image of a VM made on the VMID is kept,
+// as is one whose storage reports no creation time. The nodes are those whose view of the datastores the VM's images
+// are created through, the first one giving the time. When it cannot, the VM is made as before.
 func vmFreeOrphanImagesBeforeCreate(
 	ctx context.Context,
 	client proxmox.Client,
@@ -203,25 +203,28 @@ func vmFreeOrphanImagesBeforeCreate(
 	}
 
 	createdBefore := time.Time(nodeTime.UTCTime).Unix()
+	cloudInitImage := fmt.Sprintf("vm-%d-cloudinit", vmID)
 
-	_, err = client.Cluster().GetVMNodeName(ctx, vmID)
-	if err == nil {
-		return nil
-	}
+	// heldErr is why the VMID was not found free, which leaves every image in place from then on.
+	var heldErr error
 
-	if !errors.Is(err, cluster.ErrVMDoesNotExist) {
-		tflog.Warn(ctx, "could not check that no VM holds the VMID; its leftover images are not removed", map[string]any{
-			"vm_id": vmID,
-			"error": err.Error(),
-		})
+	free := func(image *storage.DatastoreFileListResponseData) bool {
+		if heldErr != nil || !strings.Contains(image.VolumeID, cloudInitImage) ||
+			image.CreationTime == nil || *image.CreationTime >= createdBefore {
+			return false
+		}
 
-		return nil
+		if _, err := client.Cluster().GetNextID(ctx, &vmID); err != nil {
+			heldErr = err
+
+			return false
+		}
+
+		return true
 	}
 
 	for _, nodeName := range nodeNames {
-		err = client.Node(nodeName).VM(vmID).FreeImages(ctx, datastores, func(image *storage.DatastoreFileListResponseData) bool {
-			return image.CreationTime != nil && *image.CreationTime < createdBefore
-		})
+		err = client.Node(nodeName).VM(vmID).FreeImages(ctx, datastores, free)
 		if err != nil {
 			if ctx.Err() != nil {
 				return diag.FromErr(err)
@@ -233,6 +236,13 @@ func vmFreeOrphanImagesBeforeCreate(
 				"error": err.Error(),
 			})
 		}
+	}
+
+	if heldErr != nil {
+		tflog.Warn(ctx, "the VMID was not found free; its leftover images are not removed", map[string]any{
+			"vm_id": vmID,
+			"error": heldErr.Error(),
+		})
 	}
 
 	return nil
@@ -253,8 +263,8 @@ func volumeDatastores(fileVolumes ...string) []string {
 }
 
 // vmFreeOrphanImagesBeforeClone runs vmFreeOrphanImagesBeforeCreate for a clone of VM cloneVMID onto vmID: on the
-// clone's target datastore, or the source VM's datastores when it has none, and the cloud-init drive's datastore,
-// through the target node and the source node.
+// clone's target datastore, or the datastore of the source VM's cloud-init drive when it has none, and the datastore
+// of the cloud-init drive to add, through the target node and the source node.
 func vmFreeOrphanImagesBeforeClone(
 	ctx context.Context,
 	client proxmox.Client,
@@ -288,8 +298,11 @@ func vmFreeOrphanImagesBeforeClone(
 			return nil
 		}
 
-		sourceVolumes, _ := vmConfigVolumes(sourceConfig, cloneVMID)
-		volumes = slices.AppendSeq(volumes, maps.Keys(sourceVolumes))
+		for _, device := range sourceConfig.StorageDevices {
+			if device != nil && device.IsCloudInitDrive(cloneVMID) {
+				volumes = append(volumes, device.FileVolume)
+			}
+		}
 	}
 
 	if initialization, ok := d.Get(mkInitialization).([]any); ok && len(initialization) > 0 && initialization[0] != nil {

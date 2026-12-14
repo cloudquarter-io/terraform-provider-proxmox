@@ -9,6 +9,8 @@ package vms
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -22,7 +24,7 @@ import (
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/storage"
 )
 
-// fakeDatastore serves a datastore's content listing and the removal of its volumes. A removal answers as
+// fakeDatastore serves datastore nfs's content listing and the removal of its volumes. A removal answers as
 // removeAnswer says for that call, and takes the volume away only when it answers OK without leaking it.
 type fakeDatastore struct {
 	mu      sync.Mutex
@@ -31,19 +33,23 @@ type fakeDatastore struct {
 	// removeAnswer returns, for the n-th removal of a volume (from 1), the HTTP status PVE answers with, and whether
 	// an OK removal leaves the volume behind, as PVE's own removals do when they time out on the storage's lock.
 	removeAnswer func(volumeID string, n int) (int, bool)
+	// taskExit, when set, makes an OK removal run as a task, which ends with the exit status taskExit returns for the
+	// n-th removal of the volume; only "OK" takes the volume away.
+	taskExit func(volumeID string, n int) string
+	tasks    map[string]string // UPID -> exit status
 }
 
-func (f *fakeDatastore) serve(t *testing.T, datastoreID string) *httptest.Server {
+func (f *fakeDatastore) serve(t *testing.T) *httptest.Server {
 	t.Helper()
 
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("GET /api2/json/storage/"+datastoreID+"/content", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api2/json/storage/nfs/content", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
 		// The listing names every VM's volumes, so that the owner check is the client's.
-		data := []map[string]any{}
+		data := make([]map[string]any, 0, len(f.volumes))
 		for volumeID, vmID := range f.volumes {
 			data = append(data, map[string]any{"volid": volumeID, "vmid": vmID, "content": "images", "format": "qcow2"})
 		}
@@ -54,14 +60,26 @@ func (f *fakeDatastore) serve(t *testing.T, datastoreID string) *httptest.Server
 		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": data}))
 	})
 
-	mux.HandleFunc("DELETE /api2/json/storage/"+datastoreID+"/content/{volume}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("DELETE /api2/json/storage/nfs/content/{volume}", func(w http.ResponseWriter, r *http.Request) {
 		volumeID := r.PathValue("volume")
 
 		f.mu.Lock()
 		f.removes[volumeID]++
-		code, leaks := f.removeAnswer(volumeID, f.removes[volumeID])
+		n := f.removes[volumeID]
+		code, leaks := f.removeAnswer(volumeID, n)
 
-		if code == http.StatusOK && !leaks {
+		// A null task ID: the removal finished within the request.
+		var taskID any
+
+		exitStatus := "OK"
+		if code == http.StatusOK && f.taskExit != nil {
+			exitStatus = f.taskExit(volumeID, n)
+			upid := fmt.Sprintf("UPID:pve:%08X:00000000:6B200000:imgdel:%s:root@pam:", len(f.tasks)+1, volumeID)
+			f.tasks[upid] = exitStatus
+			taskID = upid
+		}
+
+		if code == http.StatusOK && !leaks && exitStatus == "OK" {
 			delete(f.volumes, volumeID)
 		}
 		f.mu.Unlock()
@@ -69,8 +87,23 @@ func (f *fakeDatastore) serve(t *testing.T, datastoreID string) *httptest.Server
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 
-		// A null task ID: the removal finished within the request.
-		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": nil}))
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": taskID}))
+	})
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/status", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		exitStatus := f.tasks[r.PathValue("upid")]
+		f.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"status": "stopped", "exitstatus": exitStatus},
+		}))
+	})
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/log", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": []any{}}))
 	})
 
 	return httptest.NewTLSServer(mux)
@@ -80,20 +113,10 @@ func (f *fakeDatastore) state() (map[string]int, map[string]int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	volumes := map[string]int{}
-	for k, v := range f.volumes {
-		volumes[k] = v
-	}
-
-	removes := map[string]int{}
-	for k, v := range f.removes {
-		removes[k] = v
-	}
-
-	return volumes, removes
+	return maps.Clone(f.volumes), maps.Clone(f.removes)
 }
 
-func newFreeImagesClient(t *testing.T, endpoint string, vmID int) *Client {
+func newFreeImagesClient(t *testing.T, endpoint string) *Client {
 	t.Helper()
 
 	conn, err := api.NewConnection(endpoint, true, "", nil)
@@ -105,7 +128,7 @@ func newFreeImagesClient(t *testing.T, endpoint string, vmID int) *Client {
 	apiClient, err := api.NewClient(creds, conn)
 	require.NoError(t, err)
 
-	return &Client{Client: apiClient, VMID: vmID}
+	return &Client{Client: apiClient, VMID: 100}
 }
 
 const (
@@ -127,10 +150,10 @@ func TestFreeImages_RemovesAnImageARemovalLeftBehind(t *testing.T) {
 		},
 	}
 
-	server := ds.serve(t, "nfs")
+	server := ds.serve(t)
 	defer server.Close()
 
-	client := newFreeImagesClient(t, server.URL, 100)
+	client := newFreeImagesClient(t, server.URL)
 
 	err := client.FreeImages(t.Context(), []string{"nfs"}, func(*storage.DatastoreFileListResponseData) bool { return true })
 	require.NoError(t, err)
@@ -153,10 +176,10 @@ func TestFreeImages_RemovesOnlyTheVMsSelectedImages(t *testing.T) {
 		},
 	}
 
-	server := ds.serve(t, "nfs")
+	server := ds.serve(t)
 	defer server.Close()
 
-	client := newFreeImagesClient(t, server.URL, 100)
+	client := newFreeImagesClient(t, server.URL)
 
 	err := client.FreeImages(t.Context(), []string{"nfs"}, func(image *storage.DatastoreFileListResponseData) bool {
 		return image.VolumeID != diskVolume
@@ -189,10 +212,10 @@ func TestFreeImages_RefusedPermissionEndsAtOnce(t *testing.T) {
 		},
 	}
 
-	server := ds.serve(t, "nfs")
+	server := ds.serve(t)
 	defer server.Close()
 
-	client := newFreeImagesClient(t, server.URL, 100)
+	client := newFreeImagesClient(t, server.URL)
 
 	err := client.FreeImages(ctx, []string{"nfs"}, func(*storage.DatastoreFileListResponseData) bool { return true })
 	require.Error(t, err)
@@ -222,10 +245,10 @@ func TestFreeImages_ReportsTheImagesLeftWhenItsContextEnds(t *testing.T) {
 		return http.StatusOK, true
 	}
 
-	server := ds.serve(t, "nfs")
+	server := ds.serve(t)
 	defer server.Close()
 
-	client := newFreeImagesClient(t, server.URL, 100)
+	client := newFreeImagesClient(t, server.URL)
 
 	err := client.FreeImages(ctx, []string{"nfs"}, func(*storage.DatastoreFileListResponseData) bool { return true })
 	require.Error(t, err)
@@ -233,4 +256,104 @@ func TestFreeImages_ReportsTheImagesLeftWhenItsContextEnds(t *testing.T) {
 
 	volumes, _ := ds.state()
 	assert.Contains(t, volumes, cloudInitVolume)
+}
+
+// TestFreeImages_TriesAgainOnlyARemovalThatCanGo verifies that a removal is tried again when PVE timed out on the
+// storage's lock or no node answered, and that any other failed removal ends it at once, as no later attempt would
+// differ.
+func TestFreeImages_TriesAgainOnlyARemovalThatCanGo(t *testing.T) {
+	t.Parallel()
+
+	const lockTimeout = "cfs-lock 'storage-nfs' error: got lock request timeout"
+
+	tests := []struct {
+		name string
+		// answer is what the n-th removal answers: its HTTP status and, for an OK one, its task's exit status.
+		answer      func(n int) (int, string)
+		wantRemoves int
+		wantRemoved bool
+	}{
+		{
+			// The task wait tries a lock timeout again 3 times on its own.
+			name: "a removal that timed out on the lock",
+			answer: func(n int) (int, string) {
+				if n <= 3 {
+					return http.StatusOK, lockTimeout
+				}
+
+				return http.StatusOK, "OK"
+			},
+			wantRemoves: 4,
+			wantRemoved: true,
+		},
+		{
+			// The removal tries an unanswered request again 3 times on its own.
+			name: "a removal no node answered",
+			answer: func(n int) (int, string) {
+				if n <= 3 {
+					return 596, ""
+				}
+
+				return http.StatusOK, "OK"
+			},
+			wantRemoves: 4,
+			wantRemoved: true,
+		},
+		{
+			name: "a removal that failed otherwise",
+			answer: func(int) (int, string) {
+				return http.StatusOK, "rbd error: rbd: error: image still has watchers"
+			},
+			wantRemoves: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// A removal past the ones wanted ends the context, so that a wait that does not end at once still ends.
+			ctx, expire := context.WithCancelCause(t.Context())
+			defer expire(nil)
+
+			ds := &fakeDatastore{
+				volumes: map[string]int{cloudInitVolume: 100},
+				removes: map[string]int{},
+				tasks:   map[string]string{},
+			}
+			ds.removeAnswer = func(_ string, n int) (int, bool) {
+				if n > tt.wantRemoves {
+					expire(context.DeadlineExceeded)
+				}
+
+				code, _ := tt.answer(n)
+
+				return code, false
+			}
+			ds.taskExit = func(_ string, n int) string {
+				_, exitStatus := tt.answer(n)
+
+				return exitStatus
+			}
+
+			server := ds.serve(t)
+			defer server.Close()
+
+			client := newFreeImagesClient(t, server.URL)
+
+			err := client.FreeImages(ctx, []string{"nfs"}, func(*storage.DatastoreFileListResponseData) bool { return true })
+
+			volumes, removes := ds.state()
+			assert.Equal(t, tt.wantRemoves, removes[cloudInitVolume])
+
+			if tt.wantRemoved {
+				require.NoError(t, err)
+				assert.Empty(t, volumes)
+			} else {
+				require.Error(t, err)
+				require.NotErrorIs(t, err, context.DeadlineExceeded)
+				assert.Contains(t, volumes, cloudInitVolume)
+			}
+		})
+	}
 }

@@ -11,17 +11,19 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"time"
 
 	retrylib "github.com/avast/retry-go/v5"
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/storage"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/retry"
 )
 
 // FreeImages removes the disk images that PVE lists as owned by the VM on the given datastores and that free selects,
-// and returns once a listing shows none of them. A removal that fails, such as one that times out on the storage's
-// lock, is tried again until ctx ends. A listing that fails, and a refused permission (IsPermissionRefused), end it.
+// and returns once a listing shows none of them. A removal that times out on the storage's lock, or that no node
+// answered, is tried again until ctx ends; any other failed removal, and a failed listing, end it.
 //
 // PVE removes a disk image under its storage's lock. When it times out on that lock while destroying a VM or deleting
 // a drive from its config, it only warns and keeps going: the task ends OK and the image stays on the storage, where
@@ -47,9 +49,6 @@ func (c *Client) FreeImages(
 		retrylib.DelayType(retrylib.FixedDelay),
 		retrylib.Delay(time.Second),
 		retrylib.LastErrorOnly(true),
-		retrylib.RetryIf(func(err error) bool {
-			return !IsPermissionRefused(err)
-		}),
 	).Do(func() error {
 		left := 0
 		lastErr = nil
@@ -74,6 +73,10 @@ func (c *Client) FreeImages(
 
 				// Whether it went, the next listing says.
 				if err := storageClient.DeleteDatastoreFile(ctx, image.VolumeID).Err(); err != nil {
+					if !removalCanBeRetried(err) {
+						return retrylib.Unrecoverable(fmt.Errorf("failed to remove disk image %s of VM %d: %w", image.VolumeID, c.VMID, err))
+					}
+
 					lastErr = err
 				}
 			}
@@ -103,6 +106,22 @@ func (c *Client) FreeImages(
 	}
 
 	return nil
+}
+
+// removalCanBeRetried reports whether a failed removal can go another time: PVE timed out on the storage's lock, no
+// node answered, or the image is already gone.
+func removalCanBeRetried(err error) bool {
+	if retry.IsLockTimeout(err) || errors.Is(err, api.ErrResourceDoesNotExist) {
+		return true
+	}
+
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		return true
+	}
+
+	target, ok := errors.AsType[*api.HTTPError](err)
+
+	return ok && target.Code > http.StatusInternalServerError
 }
 
 // IsPermissionRefused reports whether err is PVE refusing a request for want of a privilege.
