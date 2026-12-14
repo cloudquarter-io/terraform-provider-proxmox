@@ -321,9 +321,14 @@ func vmFreeOrphanImagesBeforeClone(
 }
 
 // beforeRetry returns the retry option that runs free before a VM's clone or create is dispatched again. Its errors
-// come only from a context that ended, which the dispatch then fails on too.
+// come only from a context that ended, which the dispatch then fails on too; they are logged, to say where the time
+// went.
 func beforeRetry(free func(ctx context.Context) diag.Diagnostics) retry.Option {
 	return retry.WithBeforeRedispatch(func(ctx context.Context) {
-		_ = free(ctx)
+		for _, d := range free(ctx) {
+			tflog.Warn(ctx, "leftover images of the VMID were not removed before the retry", map[string]any{
+				"error": d.Summary,
+			})
+		}
 	})
 }

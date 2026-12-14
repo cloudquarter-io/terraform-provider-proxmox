@@ -46,9 +46,9 @@ type freeTestVolume struct {
 	ctime int64 // 0: the storage reports none
 }
 
-// fakePVE serves node pve with VM 100, datastore nfs, the cluster's HA and replication state and VMID check, a destroy
-// of VM 100, and a clone of VM 9000 and a create, which fail. Each removal, destroy, clone and create is recorded in
-// order.
+// fakePVE serves node pve with VM 100, datastore nfs (seen from any node), the cluster's HA and replication state and
+// VMID check, a destroy of VM 100, and a clone of VM 9000 (from any node) and a create, which fail. Each removal,
+// destroy, clone and create is recorded in order.
 type fakePVE struct {
 	mu          sync.Mutex
 	config      map[string]any // nil: no VM 100
@@ -67,6 +67,7 @@ type fakePVE struct {
 	// leakFirst is how many clones or creates, from the first, run as a task that times out on the storage's lock and
 	// leaves the new VM's cloud-init image behind, as PVE's cleanup does when its removal times out too.
 	leakFirst int
+	nfsShared bool
 	made      int
 	tasks     map[string]string // UPID -> exit status
 }
@@ -162,7 +163,11 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, []map[string]any{})
 	})
 
-	mux.HandleFunc("GET /api2/json/nodes/pve/storage/nfs/content", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api2/json/nodes/{node}/storage/nfs/status", func(w http.ResponseWriter, _ *http.Request) {
+		writeData(w, map[string]any{"type": "nfs", "content": "images", "active": 1, "enabled": 1, "shared": f.nfsShared})
+	})
+
+	mux.HandleFunc("GET /api2/json/nodes/{node}/storage/nfs/content", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
@@ -180,7 +185,7 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, data)
 	})
 
-	mux.HandleFunc("DELETE /api2/json/nodes/pve/storage/nfs/content/{volume}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("DELETE /api2/json/nodes/{node}/storage/nfs/content/{volume}", func(w http.ResponseWriter, r *http.Request) {
 		if f.refuseFree {
 			http.Error(w, "Permission check failed (/storage/nfs, Datastore.Allocate)", http.StatusForbidden)
 			return
@@ -194,16 +199,16 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, nil)
 	})
 
-	mux.HandleFunc("GET /api2/json/nodes/pve/qemu/9000/config", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api2/json/nodes/{node}/qemu/9000/config", func(w http.ResponseWriter, _ *http.Request) {
 		writeData(w, f.source)
 	})
 
 	// A clone or create is recorded and, past leakFirst, refused, which ends the VM's creation there.
 	for pattern, made := range map[string]string{
-		"POST /api2/json/nodes/pve/qemu/9000/clone": "clone",
-		"POST /api2/json/nodes/pve/qemu":            "create",
+		"POST /api2/json/nodes/{node}/qemu/9000/clone": "clone",
+		"POST /api2/json/nodes/pve/qemu":               "create",
 	} {
-		mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 
@@ -217,12 +222,23 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 
 			f.volumes[freeTestCloudInit] = freeTestVolume{vmID: 100, ctime: freeTestNow - 1}
 
-			upid := fmt.Sprintf("UPID:pve:%08X:00000000:6B200000:qm%s:100:root@pam:", f.made, made)
+			node := r.PathValue("node")
+			if node == "" {
+				node = "pve"
+			}
+
+			upid := fmt.Sprintf("UPID:%s:%08X:00000000:6B200000:qm%s:100:root@pam:", node, f.made, made)
 			if f.tasks == nil {
 				f.tasks = map[string]string{}
 			}
 
-			f.tasks[upid] = "clone failed: cfs-lock 'storage-nfs' error: got lock request timeout"
+			// PVE's exit status of a clone or create whose disk allocation timed out on the storage's lock.
+			const lockTimeout = "cfs-lock 'storage-nfs' error: got lock request timeout"
+			if made == "clone" {
+				f.tasks[upid] = "clone failed: " + lockTimeout
+			} else {
+				f.tasks[upid] = "unable to create VM 100 - " + lockTimeout
+			}
 
 			writeData(w, upid)
 		})
@@ -245,7 +261,7 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, destroyUPID)
 	})
 
-	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/status", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api2/json/nodes/{node}/tasks/{upid}/status", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
@@ -257,7 +273,7 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, map[string]any{"status": "stopped", "exitstatus": exitStatus})
 	})
 
-	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/log", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api2/json/nodes/{node}/tasks/{upid}/log", func(w http.ResponseWriter, _ *http.Request) {
 		writeData(w, []map[string]any{})
 	})
 
@@ -524,6 +540,7 @@ func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 		raw       map[string]any
 		source    map[string]any
 		leakFirst int
+		nfsShared bool
 		wantMade  []string
 	}{
 		{
@@ -535,6 +552,26 @@ func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 		{
 			name:      "a clone retried",
 			raw:       map[string]any{mkClone: []any{map[string]any{mkCloneVMID: 9000, mkCloneRetries: 2}}},
+			source:    map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
+			leakFirst: 1,
+			wantMade:  []string{freeTestCloudInit, "clone", freeTestCloudInit, "clone"},
+		},
+		{
+			name: "a clone from another node onto shared storage, retried",
+			raw: map[string]any{mkClone: []any{map[string]any{
+				mkCloneVMID: 9000, mkCloneNodeName: "pve2", mkCloneRetries: 2,
+			}}},
+			source:    map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
+			leakFirst: 1,
+			nfsShared: true,
+			wantMade:  []string{freeTestCloudInit, "clone", freeTestCloudInit, "clone"},
+		},
+		{
+			// The clone is made on the source's node, then migrated.
+			name: "a clone from another node onto local storage, retried",
+			raw: map[string]any{mkClone: []any{map[string]any{
+				mkCloneVMID: 9000, mkCloneNodeName: "pve2", mkCloneRetries: 2,
+			}}},
 			source:    map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
 			leakFirst: 1,
 			wantMade:  []string{freeTestCloudInit, "clone", freeTestCloudInit, "clone"},
@@ -559,6 +596,7 @@ func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 			pve := &fakePVE{
 				source:    tt.source,
 				leakFirst: tt.leakFirst,
+				nfsShared: tt.nfsShared,
 				volumes: map[string]freeTestVolume{
 					freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600},
 					freeTestDisk:      {vmID: 100, ctime: freeTestNow - 3600},

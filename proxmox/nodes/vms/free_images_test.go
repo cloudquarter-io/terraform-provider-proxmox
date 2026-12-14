@@ -291,7 +291,7 @@ func TestFreeImages_TriesAgainOnlyARemovalThatCanGo(t *testing.T) {
 		wantRemoved bool
 	}{
 		{
-			// The removal dispatches itself again up to 3 times on a lock timeout.
+			// The removal dispatches itself up to 3 times in all on a lock timeout.
 			name: "a removal that timed out on the lock",
 			answer: func(n int) (int, string) {
 				if n <= 3 {
@@ -304,7 +304,7 @@ func TestFreeImages_TriesAgainOnlyARemovalThatCanGo(t *testing.T) {
 			wantRemoved: true,
 		},
 		{
-			// The removal dispatches itself again up to 3 times on an answer from a server error.
+			// The removal dispatches itself up to 3 times in all on a 5xx answer.
 			name: "a removal no node answered",
 			answer: func(n int) (int, string) {
 				if n <= 3 {
@@ -348,7 +348,7 @@ func TestFreeImages_TriesAgainOnlyARemovalThatCanGo(t *testing.T) {
 			wantRemoves: 1,
 		},
 		{
-			// A server error is an answer; the removal dispatches itself again up to 3 times on it.
+			// A server error is an answer; the removal dispatches itself up to 3 times in all on it.
 			name: "a removal answered with a server error that is no proxy's",
 			answer: func(int) (int, string) {
 				return http.StatusNotImplemented, ""
