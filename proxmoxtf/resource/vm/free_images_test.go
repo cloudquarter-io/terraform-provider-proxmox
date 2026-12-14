@@ -8,6 +8,7 @@ package resource
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -46,8 +47,8 @@ type freeTestVolume struct {
 }
 
 // fakePVE serves node pve with VM 100, datastore nfs, the cluster's HA and replication state and VMID check, a destroy
-// of VM 100, and a clone of VM 9000 and a create, which it refuses. Each removal, destroy, clone and create is recorded
-// in order.
+// of VM 100, and a clone of VM 9000 and a create, which fail. Each removal, destroy, clone and create is recorded in
+// order.
 type fakePVE struct {
 	mu          sync.Mutex
 	config      map[string]any // nil: no VM 100
@@ -63,6 +64,11 @@ type fakePVE struct {
 	checks   int
 	// source is the config of VM 9000 on pve, the source of a clone.
 	source map[string]any
+	// leakFirst is how many clones or creates, from the first, run as a task that times out on the storage's lock and
+	// leaves the new VM's cloud-init image behind, as PVE's cleanup does when its removal times out too.
+	leakFirst int
+	made      int
+	tasks     map[string]string // UPID -> exit status
 }
 
 func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
@@ -192,17 +198,33 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, f.source)
 	})
 
-	// A clone or create is recorded and refused, which ends the VM's creation there.
+	// A clone or create is recorded and, past leakFirst, refused, which ends the VM's creation there.
 	for pattern, made := range map[string]string{
 		"POST /api2/json/nodes/pve/qemu/9000/clone": "clone",
 		"POST /api2/json/nodes/pve/qemu":            "create",
 	} {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, _ *http.Request) {
 			f.mu.Lock()
-			f.removed = append(f.removed, made)
-			f.mu.Unlock()
+			defer f.mu.Unlock()
 
-			http.Error(w, "refused by the test", http.StatusBadRequest)
+			f.removed = append(f.removed, made)
+			f.made++
+
+			if f.made > f.leakFirst {
+				http.Error(w, "refused by the test", http.StatusBadRequest)
+				return
+			}
+
+			f.volumes[freeTestCloudInit] = freeTestVolume{vmID: 100, ctime: freeTestNow - 1}
+
+			upid := fmt.Sprintf("UPID:pve:%08X:00000000:6B200000:qm%s:100:root@pam:", f.made, made)
+			if f.tasks == nil {
+				f.tasks = map[string]string{}
+			}
+
+			f.tasks[upid] = "clone failed: cfs-lock 'storage-nfs' error: got lock request timeout"
+
+			writeData(w, upid)
 		})
 	}
 
@@ -223,8 +245,16 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, destroyUPID)
 	})
 
-	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/status", func(w http.ResponseWriter, _ *http.Request) {
-		writeData(w, map[string]any{"status": "stopped", "exitstatus": "OK"})
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/status", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		exitStatus := "OK"
+		if failed, ok := f.tasks[r.PathValue("upid")]; ok {
+			exitStatus = failed
+		}
+
+		writeData(w, map[string]any{"status": "stopped", "exitstatus": exitStatus})
 	})
 
 	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/log", func(w http.ResponseWriter, _ *http.Request) {
@@ -483,27 +513,42 @@ func TestVMDelete_RemovesImagesBeforeTheVM(t *testing.T) {
 }
 
 // TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade verifies that a clone and a custom create remove the VMID's
-// leftover cloud-init image before PVE is asked to make the VM: from the datastore of the source's cloud-init drive for
-// a clone, and from the datastore of the cloud-init drive to add for a custom create.
+// leftover cloud-init image before PVE is asked to make the VM, and again before each retry, whose failed attempt
+// left it behind: from the datastore of the source's cloud-init drive for a clone, and from the datastore of the
+// cloud-init drive to add for a custom create.
 func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name     string
-		raw      map[string]any
-		source   map[string]any
-		wantMade string
+		name      string
+		raw       map[string]any
+		source    map[string]any
+		leakFirst int
+		wantMade  []string
 	}{
 		{
 			name:     "a clone",
 			raw:      map[string]any{mkClone: []any{map[string]any{mkCloneVMID: 9000}}},
 			source:   map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
-			wantMade: "clone",
+			wantMade: []string{freeTestCloudInit, "clone"},
+		},
+		{
+			name:      "a clone retried",
+			raw:       map[string]any{mkClone: []any{map[string]any{mkCloneVMID: 9000, mkCloneRetries: 2}}},
+			source:    map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
+			leakFirst: 1,
+			wantMade:  []string{freeTestCloudInit, "clone", freeTestCloudInit, "clone"},
 		},
 		{
 			name:     "a custom create",
 			raw:      map[string]any{mkInitialization: []any{map[string]any{mkInitializationDatastoreID: "nfs"}}},
-			wantMade: "create",
+			wantMade: []string{freeTestCloudInit, "create"},
+		},
+		{
+			name:      "a custom create retried",
+			raw:       map[string]any{mkInitialization: []any{map[string]any{mkInitializationDatastoreID: "nfs"}}},
+			leakFirst: 1,
+			wantMade:  []string{freeTestCloudInit, "create", freeTestCloudInit, "create"},
 		},
 	}
 
@@ -512,7 +557,8 @@ func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 			t.Parallel()
 
 			pve := &fakePVE{
-				source: tt.source,
+				source:    tt.source,
+				leakFirst: tt.leakFirst,
 				volumes: map[string]freeTestVolume{
 					freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600},
 					freeTestDisk:      {vmID: 100, ctime: freeTestNow - 3600},
@@ -531,7 +577,8 @@ func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 			diags := vmCreate(t.Context(), d, config)
 			require.True(t, diags.HasError(), "the fake refuses to make the VM")
 
-			assert.Equal(t, []string{freeTestCloudInit, tt.wantMade}, pve.removals())
+			assert.Equal(t, tt.wantMade, pve.removals())
+			assert.Contains(t, pve.left(), freeTestDisk)
 		})
 	}
 }

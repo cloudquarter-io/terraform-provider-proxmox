@@ -25,6 +25,7 @@ import (
 	"github.com/bpg/terraform-provider-proxmox/proxmox/cluster/replications"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/storage"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/vms"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/retry"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/types"
 )
 
@@ -262,9 +263,10 @@ func volumeDatastores(fileVolumes ...string) []string {
 	return slices.Sorted(maps.Keys(datastores))
 }
 
-// vmFreeOrphanImagesBeforeClone runs vmFreeOrphanImagesBeforeCreate for a clone of VM cloneVMID onto vmID: on the
+// vmFreeOrphanImagesBeforeClone returns vmFreeOrphanImagesBeforeCreate for a clone of VM cloneVMID onto vmID: on the
 // clone's target datastore, or the datastore of the source VM's cloud-init drive when it has none, and the datastore
-// of the cloud-init drive to add, through the target node and the source node.
+// of the cloud-init drive to add, through the target node and the source node. It runs before the clone and before
+// each retry of it, whose failed attempt may have left the cloud-init image behind.
 func vmFreeOrphanImagesBeforeClone(
 	ctx context.Context,
 	client proxmox.Client,
@@ -274,7 +276,7 @@ func vmFreeOrphanImagesBeforeClone(
 	cloneVMID int,
 	vmID int,
 	cloneDatastoreID string,
-) diag.Diagnostics {
+) func(ctx context.Context) diag.Diagnostics {
 	nodeNames := []string{nodeName}
 	sourceNodeName := nodeName
 
@@ -295,7 +297,7 @@ func vmFreeOrphanImagesBeforeClone(
 				"error": err.Error(),
 			})
 
-			return nil
+			return func(context.Context) diag.Diagnostics { return nil }
 		}
 
 		for _, device := range sourceConfig.StorageDevices {
@@ -311,5 +313,17 @@ func vmFreeOrphanImagesBeforeClone(
 		}
 	}
 
-	return vmFreeOrphanImagesBeforeCreate(ctx, client, nodeNames, vmID, volumeDatastores(volumes...))
+	datastores := volumeDatastores(volumes...)
+
+	return func(ctx context.Context) diag.Diagnostics {
+		return vmFreeOrphanImagesBeforeCreate(ctx, client, nodeNames, vmID, datastores)
+	}
+}
+
+// beforeRetry returns the retry option that runs free before a VM's clone or create is dispatched again. Its errors
+// come only from a context that ended, which the dispatch then fails on too.
+func beforeRetry(free func(ctx context.Context) diag.Diagnostics) retry.Option {
+	return retry.WithBeforeRedispatch(func(ctx context.Context) {
+		_ = free(ctx)
+	})
 }

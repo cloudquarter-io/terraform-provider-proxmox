@@ -420,16 +420,15 @@ func TestWaitForTask_HTTPErrorEndsTheWait(t *testing.T) {
 	assert.Equal(t, int32(1), requests.Load(), "a poll that PVE answered must not be repeated")
 }
 
-// noNodeAnswered lists the answers of a proxy that could not reach the PVE node: pveproxy's own, and those of a proxy
-// in front of PVE.
-var noNodeAnswered = []int{
-	http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 595, 596, 597,
-}
-
 // TestWaitForTask_SurvivesStatusPollsNoNodeAnswered verifies that a task is still waited for while its status polls
 // are answered by a proxy that could not reach the node, as pveproxy answers 596 when its node's daemon does not.
 func TestWaitForTask_SurvivesStatusPollsNoNodeAnswered(t *testing.T) {
 	t.Parallel()
+
+	// The answers of a proxy that could not reach the PVE node: pveproxy's own, and those of a proxy in front of PVE.
+	noNodeAnswered := []int{
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 595, 596, 597,
+	}
 
 	for _, code := range noNodeAnswered {
 		t.Run(http.StatusText(code)+strconv.Itoa(code), func(t *testing.T) {

@@ -173,10 +173,10 @@ func doTask(
 	return result
 }
 
-// pollGotNoAnswer reports whether a request got no answer from a PVE node: no HTTP response at all (a failed
+// GotNoAnswer reports whether a request got no answer from a PVE node: no HTTP response at all (a failed
 // lookup, a refused or reset connection), or a proxy's answer that it could not reach the node. pveproxy answers
 // 595, 596 or 597 when its own connection to the node's daemon fails, and a proxy in front of PVE 502, 503 or 504.
-func pollGotNoAnswer(err error) bool {
+func GotNoAnswer(err error) bool {
 	if _, ok := errors.AsType[*url.Error](err); ok {
 		return true
 	}
@@ -223,7 +223,7 @@ func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitO
 
 			// A poll no PVE node answered says nothing about the task, which keeps running in PVE. Poll
 			// again until the context ends.
-			if pollGotNoAnswer(err) {
+			if GotNoAnswer(err) {
 				return true
 			}
 
@@ -240,7 +240,7 @@ func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitO
 			// A poll the context cut short says nothing about the polls before it.
 			if ctx.Err() == nil {
 				pollErr = nil
-				if pollGotNoAnswer(err) {
+				if GotNoAnswer(err) {
 					pollErr = err
 				}
 			}

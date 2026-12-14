@@ -611,3 +611,42 @@ func TestDoPoll_NonRetryableError(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, 1, called)
 }
+
+// TestDoTask_BeforeRedispatch verifies that the function set with WithBeforeRedispatch runs before every dispatch
+// but the first, after a failed dispatch and after a failed task alike.
+func TestDoTask_BeforeRedispatch(t *testing.T) {
+	t.Parallel()
+
+	var events []string
+
+	op := NewTaskOperation("test-op",
+		WithAttempts(3),
+		WithBaseDelay(time.Millisecond),
+		WithRetryIf(IsTransientAPIError),
+		WithBeforeRedispatch(func(context.Context) { events = append(events, "before") }),
+	)
+
+	err := op.DoTask(t.Context(),
+		func() (*string, error) {
+			events = append(events, "dispatch")
+
+			if len(events) == 1 {
+				return nil, &api.HTTPError{Code: http.StatusBadGateway, Message: "bad gateway"}
+			}
+
+			id := "UPID:test:1234"
+
+			return &id, nil
+		},
+		func(context.Context, string) error {
+			if len(events) == 3 {
+				return errors.New("cfs-lock 'storage-nfs' error: got lock request timeout")
+			}
+
+			return nil
+		},
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"dispatch", "before", "dispatch", "before", "dispatch"}, events)
+}

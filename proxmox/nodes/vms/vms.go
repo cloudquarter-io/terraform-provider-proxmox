@@ -25,20 +25,20 @@ import (
 	"github.com/bpg/terraform-provider-proxmox/utils/ip"
 )
 
-// CloneVM clones a virtual machine.
+// CloneVM clones a virtual machine. opts add to or override the clone's retry behavior.
 // The returned TaskResult carries any warnings from the task log.
-func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody) tasks.TaskResult {
+func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody, opts ...retry.Option) tasks.TaskResult {
 	// just a guard in case someone sets retries to zero unknowingly
 	if retries <= 0 {
 		retries = 1
 	}
 
-	op := retry.NewTaskOperation("VM clone",
+	op := retry.NewTaskOperation("VM clone", append([]retry.Option{
 		retry.WithAttempts(uint(retries)),
-		retry.WithBaseDelay(10*time.Second),
+		retry.WithBaseDelay(10 * time.Second),
 		retry.WithRetryIf(retry.IsTransientAPIError),
 		retry.WithAlreadyDoneCheck(retry.ErrorContains("already exists")),
-	)
+	}, opts...)...)
 
 	return c.Tasks().DoTask(ctx, op,
 		func() (*string, error) { return c.CloneVMAsync(ctx, d) },
@@ -77,16 +77,16 @@ func (c *Client) ConvertToTemplate(ctx context.Context) tasks.TaskResult {
 	return tasks.TaskOK()
 }
 
-// CreateVM creates a virtual machine.
-func (c *Client) CreateVM(ctx context.Context, d *CreateRequestBody) tasks.TaskResult {
-	op := retry.NewTaskOperation("VM create",
+// CreateVM creates a virtual machine. opts add to or override the create's retry behavior.
+func (c *Client) CreateVM(ctx context.Context, d *CreateRequestBody, opts ...retry.Option) tasks.TaskResult {
+	op := retry.NewTaskOperation("VM create", append([]retry.Option{
 		// PVE writes the new VM's config with "lock: create" before it forks the worker and keeps it when the fork
 		// fails, so a retry would only find that config and take "already exists" for success.
 		retry.WithRetryIf(func(err error) bool {
 			return retry.IsTransientAPIError(err) && !retry.IsNoWorkerUPID(err)
 		}),
 		retry.WithAlreadyDoneCheck(retry.ErrorContains("already exists")),
-	)
+	}, opts...)...)
 
 	res := c.Tasks().DoTask(ctx, op,
 		func() (*string, error) { return c.CreateVMAsync(ctx, d) },

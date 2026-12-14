@@ -9,6 +9,7 @@ package vms
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -30,8 +31,9 @@ type fakeDatastore struct {
 	mu      sync.Mutex
 	volumes map[string]int // volume ID -> owning VMID
 	removes map[string]int
-	// removeAnswer returns, for the n-th removal of a volume (from 1), the HTTP status PVE answers with, and whether
-	// an OK removal leaves the volume behind, as PVE's own removals do when they time out on the storage's lock.
+	// removeAnswer returns, for the n-th removal of a volume (from 1), the HTTP status PVE answers with (0: none, the
+	// connection is closed), and whether an OK removal leaves the volume behind, as PVE's own removals do when they
+	// time out on the storage's lock.
 	removeAnswer func(volumeID string, n int) (int, bool)
 	// taskExit, when set, makes an OK removal run as a task, which ends with the exit status taskExit returns for the
 	// n-th removal of the volume; only "OK" takes the volume away.
@@ -67,6 +69,18 @@ func (f *fakeDatastore) serve(t *testing.T) *httptest.Server {
 		f.removes[volumeID]++
 		n := f.removes[volumeID]
 		code, leaks := f.removeAnswer(volumeID, n)
+
+		// Code 0: the removal gets no HTTP answer at all.
+		if code == 0 {
+			f.mu.Unlock()
+
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if assert.NoError(t, err) {
+				assert.NoError(t, conn.Close())
+			}
+
+			return
+		}
 
 		// A null task ID: the removal finished within the request.
 		var taskID any
@@ -219,7 +233,10 @@ func TestFreeImages_RefusedPermissionEndsAtOnce(t *testing.T) {
 
 	err := client.FreeImages(ctx, []string{"nfs"}, func(*storage.DatastoreFileListResponseData) bool { return true })
 	require.Error(t, err)
-	assert.True(t, IsPermissionRefused(err))
+
+	refused, ok := errors.AsType[*api.HTTPError](err)
+	require.True(t, ok, "%v", err)
+	assert.Equal(t, http.StatusForbidden, refused.Code)
 
 	_, removes := ds.state()
 	assert.Equal(t, 1, removes[cloudInitVolume])
@@ -259,8 +276,8 @@ func TestFreeImages_ReportsTheImagesLeftWhenItsContextEnds(t *testing.T) {
 }
 
 // TestFreeImages_TriesAgainOnlyARemovalThatCanGo verifies that a removal is tried again when PVE timed out on the
-// storage's lock or no node answered, and that any other failed removal ends it at once, as no later attempt would
-// differ.
+// storage's lock, no node answered, or the image is already gone, and that any other failed removal ends it at once,
+// as no later attempt would differ.
 func TestFreeImages_TriesAgainOnlyARemovalThatCanGo(t *testing.T) {
 	t.Parallel()
 
@@ -274,7 +291,7 @@ func TestFreeImages_TriesAgainOnlyARemovalThatCanGo(t *testing.T) {
 		wantRemoved bool
 	}{
 		{
-			// The task wait tries a lock timeout again 3 times on its own.
+			// The removal dispatches itself again up to 3 times on a lock timeout.
 			name: "a removal that timed out on the lock",
 			answer: func(n int) (int, string) {
 				if n <= 3 {
@@ -287,7 +304,7 @@ func TestFreeImages_TriesAgainOnlyARemovalThatCanGo(t *testing.T) {
 			wantRemoved: true,
 		},
 		{
-			// The removal tries an unanswered request again 3 times on its own.
+			// The removal dispatches itself again up to 3 times on an answer from a server error.
 			name: "a removal no node answered",
 			answer: func(n int) (int, string) {
 				if n <= 3 {
@@ -300,11 +317,43 @@ func TestFreeImages_TriesAgainOnlyARemovalThatCanGo(t *testing.T) {
 			wantRemoved: true,
 		},
 		{
+			name: "a removal that got no HTTP answer",
+			answer: func(n int) (int, string) {
+				if n == 1 {
+					return 0, ""
+				}
+
+				return http.StatusOK, "OK"
+			},
+			wantRemoves: 2,
+			wantRemoved: true,
+		},
+		{
+			name: "a removal of an image already gone",
+			answer: func(n int) (int, string) {
+				if n == 1 {
+					return http.StatusNotFound, ""
+				}
+
+				return http.StatusOK, "OK"
+			},
+			wantRemoves: 2,
+			wantRemoved: true,
+		},
+		{
 			name: "a removal that failed otherwise",
 			answer: func(int) (int, string) {
 				return http.StatusOK, "rbd error: rbd: error: image still has watchers"
 			},
 			wantRemoves: 1,
+		},
+		{
+			// A server error is an answer; the removal dispatches itself again up to 3 times on it.
+			name: "a removal answered with a server error that is no proxy's",
+			answer: func(int) (int, string) {
+				return http.StatusNotImplemented, ""
+			},
+			wantRemoves: 3,
 		},
 	}
 

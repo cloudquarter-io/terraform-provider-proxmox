@@ -10,26 +10,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
 	"time"
 
 	retrylib "github.com/avast/retry-go/v5"
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/storage"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/tasks"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/retry"
 )
 
 // FreeImages removes the disk images that PVE lists as owned by the VM on the given datastores and that free selects,
-// and returns once a listing shows none of them. A removal that times out on the storage's lock, or that no node
-// answered, is tried again until ctx ends; any other failed removal, and a failed listing, end it.
+// and returns once a listing shows none of them. A removal that times out on the storage's lock, that no node
+// answered (tasks.GotNoAnswer), or whose image is already gone, is tried again until ctx ends; any other failed
+// removal, and a failed listing, end it.
 //
 // PVE removes a disk image under its storage's lock. When it times out on that lock while destroying a VM or deleting
 // a drive from its config, it only warns and keeps going: the task ends OK and the image stays on the storage, where
 // it fails every later creation of the same image ("disk image ... already exists"), also for a VM given the VMID
-// later. A removal through the storage's content API fails instead, so it can be tried again. Call it while the VM
-// exists: its config holds the VMID, so the images listed as the VM's can be no other VM's.
+// later. A removal through the storage's content API fails instead, so it can be tried again. PVE lists an image as
+// the VMID's by its name alone: free must select only images no other VM uses.
 func (c *Client) FreeImages(
 	ctx context.Context,
 	datastoreIDs []string,
@@ -109,24 +109,7 @@ func (c *Client) FreeImages(
 }
 
 // removalCanBeRetried reports whether a failed removal can go another time: PVE timed out on the storage's lock, no
-// node answered, or the image is already gone.
+// node answered, or the image is already gone, which the next listing shows.
 func removalCanBeRetried(err error) bool {
-	if retry.IsLockTimeout(err) || errors.Is(err, api.ErrResourceDoesNotExist) {
-		return true
-	}
-
-	if _, ok := errors.AsType[*url.Error](err); ok {
-		return true
-	}
-
-	target, ok := errors.AsType[*api.HTTPError](err)
-
-	return ok && target.Code > http.StatusInternalServerError
-}
-
-// IsPermissionRefused reports whether err is PVE refusing a request for want of a privilege.
-func IsPermissionRefused(err error) bool {
-	target, ok := errors.AsType[*api.HTTPError](err)
-
-	return ok && target.Code == http.StatusForbidden
+	return retry.IsLockTimeout(err) || tasks.GotNoAnswer(err) || errors.Is(err, api.ErrResourceDoesNotExist)
 }

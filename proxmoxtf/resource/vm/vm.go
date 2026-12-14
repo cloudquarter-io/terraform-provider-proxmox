@@ -2411,7 +2411,8 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 		cloneBody.PoolID = &poolID
 	}
 
-	if diags := vmFreeOrphanImagesBeforeClone(ctx, client, d, nodeName, cloneNodeName, cloneVMID, vmID, cloneDatastoreID); diags.HasError() {
+	freeOrphans := vmFreeOrphanImagesBeforeClone(ctx, client, d, nodeName, cloneNodeName, cloneVMID, vmID, cloneDatastoreID)
+	if diags := freeOrphans(ctx); diags.HasError() {
 		return diags
 	}
 
@@ -2446,7 +2447,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 			//  on a different node is currently not supported by proxmox.
 			cloneBody.TargetNodeName = &nodeName
 
-			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody)
+			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, beforeRetry(freeOrphans))
 
 			cloneDiags = sdkresource.TaskResultDiags(cloneResult, "VM clone")
 			if cloneDiags.HasError() {
@@ -2459,7 +2460,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 			//  https://forum.proxmox.com/threads/500-cant-clone-to-non-shared-storage-local.49078/#post-229727
 
 			// Temporarily clone to local node
-			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody)
+			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, beforeRetry(freeOrphans))
 
 			cloneDiags = sdkresource.TaskResultDiags(cloneResult, "VM clone")
 			if cloneDiags.HasError() {
@@ -2492,7 +2493,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 			}
 		}
 	} else {
-		cloneResult := client.Node(nodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody)
+		cloneResult := client.Node(nodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, beforeRetry(freeOrphans))
 
 		cloneDiags = sdkresource.TaskResultDiags(cloneResult, "VM clone")
 		if cloneDiags.HasError() {
@@ -3487,12 +3488,16 @@ func vmCreateCustom(ctx context.Context, d *schema.ResourceData, m any) diag.Dia
 		createBody.HookScript = &hookScript
 	}
 
-	diags := vmFreeOrphanImagesBeforeCreate(ctx, client, []string{nodeName}, vmID, volumeDatastores(initializationFileVolume))
-	if diags.HasError() {
+	freeOrphans := func(ctx context.Context) diag.Diagnostics {
+		return vmFreeOrphanImagesBeforeCreate(ctx, client, []string{nodeName}, vmID, volumeDatastores(initializationFileVolume))
+	}
+	if diags := freeOrphans(ctx); diags.HasError() {
 		return diags
 	}
 
-	customDiags := sdkresource.TaskResultDiags(client.Node(nodeName).VM(0).CreateVM(ctx, createBody), "VM create")
+	createResult := client.Node(nodeName).VM(0).CreateVM(ctx, createBody, beforeRetry(freeOrphans))
+
+	customDiags := sdkresource.TaskResultDiags(createResult, "VM create")
 	if customDiags.HasError() {
 		return customDiags
 	}

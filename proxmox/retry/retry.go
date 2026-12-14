@@ -27,6 +27,8 @@ type Operation struct {
 	isTaskDone     func(error) bool
 	retryTaskIf    func(error) bool
 	untilSucceeded bool
+	// beforeRedispatch runs before every dispatch but the first.
+	beforeRedispatch func(ctx context.Context)
 }
 
 // retryableTaskError marks a task failure that DoTask may dispatch again.
@@ -69,6 +71,12 @@ func WithAlreadyDoneCheck(fn func(error) bool) Option {
 // predicate must identify the object itself; a generic "already exists" also matches storage errors.
 func WithAlreadyDoneTaskCheck(fn func(error) bool) Option {
 	return func(o *Operation) { o.isTaskDone = fn }
+}
+
+// WithBeforeRedispatch sets a function DoTask runs before it dispatches the task again, such as to clear what a failed
+// task left behind that would fail the next one.
+func WithBeforeRedispatch(fn func(ctx context.Context)) Option {
+	return func(o *Operation) { o.beforeRedispatch = fn }
 }
 
 // IsTransientAPIError returns true for HTTP 5xx, "got no worker upid",
@@ -149,6 +157,7 @@ func (o *Operation) DoTask(
 	waitFn func(ctx context.Context, taskID string) error,
 ) error {
 	dispatchFailed := false
+	dispatched := false
 
 	retryOpts := []retrylib.Option{
 		retrylib.Context(ctx),
@@ -186,6 +195,12 @@ func (o *Operation) DoTask(
 	//nolint:wrapcheck // errors from dispatchFn/waitFn pass through intentionally
 	return retrylib.New(retryOpts...).Do(func() error {
 		afterDispatchError := dispatchFailed
+
+		if dispatched && o.beforeRedispatch != nil {
+			o.beforeRedispatch(ctx)
+		}
+
+		dispatched = true
 
 		taskID, err := dispatchFn()
 
