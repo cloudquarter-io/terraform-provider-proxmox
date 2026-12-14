@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.127.0](https://github.com/bpg/terraform-provider-proxmox/compare/v0.126.0...v0.127.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **vm:** apply a disk path_in_datastore change to another volume ([#3441](https://github.com/bpg/terraform-provider-proxmox/issues/3441))
+
+### Features
+
+* **network:** add OVS bridge, bond and internal port resources ([#3405](https://github.com/bpg/terraform-provider-proxmox/issues/3405)) ([c8ecfa5](https://github.com/bpg/terraform-provider-proxmox/commit/c8ecfa53696f1bd481b12cd51ff647daf2d2a72b))
+
+
+### Bug Fixes
+
+* **vm:** apply a disk path_in_datastore change to another volume ([#3441](https://github.com/bpg/terraform-provider-proxmox/issues/3441)) ([0ed9fd4](https://github.com/bpg/terraform-provider-proxmox/commit/0ed9fd4fda2f33bc153ca4d3b21ba4627b5313cd))
+
 ## [0.126.0](https://github.com/bpg/terraform-provider-proxmox/compare/v0.125.2...v0.126.0) (2026-12-13)
 
 
