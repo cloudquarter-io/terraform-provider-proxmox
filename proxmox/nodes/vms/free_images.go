@@ -21,14 +21,18 @@ import (
 
 // FreeImages removes the disk images that PVE lists as owned by the VM on the given datastores and that free selects,
 // and returns once a listing shows none of them. A removal that fails, such as one that times out on the storage's
-// lock, is tried again until ctx ends; a refused permission ends it at once.
+// lock, is tried again until ctx ends. A listing that fails, and a refused permission (IsPermissionRefused), end it.
 //
 // PVE removes a disk image under its storage's lock. When it times out on that lock while destroying a VM or deleting
 // a drive from its config, it only warns and keeps going: the task ends OK and the image stays on the storage, where
 // it fails every later creation of the same image ("disk image ... already exists"), also for a VM given the VMID
 // later. A removal through the storage's content API fails instead, so it can be tried again. Call it while the VM
 // exists: its config holds the VMID, so the images listed as the VM's can be no other VM's.
-func (c *Client) FreeImages(ctx context.Context, datastoreIDs []string, free func(volumeID string) bool) error {
+func (c *Client) FreeImages(
+	ctx context.Context,
+	datastoreIDs []string,
+	free func(image *storage.DatastoreFileListResponseData) bool,
+) error {
 	if len(datastoreIDs) == 0 {
 		return nil
 	}
@@ -44,9 +48,7 @@ func (c *Client) FreeImages(ctx context.Context, datastoreIDs []string, free fun
 		retrylib.Delay(time.Second),
 		retrylib.LastErrorOnly(true),
 		retrylib.RetryIf(func(err error) bool {
-			target, ok := errors.AsType[*api.HTTPError](err)
-
-			return !ok || target.Code != http.StatusForbidden
+			return !IsPermissionRefused(err)
 		}),
 	).Do(func() error {
 		left := 0
@@ -55,13 +57,16 @@ func (c *Client) FreeImages(ctx context.Context, datastoreIDs []string, free fun
 		for _, datastoreID := range datastoreIDs {
 			storageClient := &storage.Client{Client: c.Client, StorageName: datastoreID}
 
+			// The listing retries what it can on its own: what it gives up on, a pass does not get past.
 			images, err := storageClient.ListVMImages(ctx, c.VMID)
 			if err != nil {
-				return fmt.Errorf("failed to list the disk images of VM %d on datastore %s: %w", c.VMID, datastoreID, err)
+				return retrylib.Unrecoverable(
+					fmt.Errorf("failed to list the disk images of VM %d on datastore %s: %w", c.VMID, datastoreID, err),
+				)
 			}
 
 			for _, image := range images {
-				if image.VMID == nil || *image.VMID != c.VMID || !free(image.VolumeID) {
+				if image.VMID == nil || *image.VMID != c.VMID || !free(image) {
 					continue
 				}
 
@@ -98,4 +103,11 @@ func (c *Client) FreeImages(ctx context.Context, datastoreIDs []string, free fun
 	}
 
 	return nil
+}
+
+// IsPermissionRefused reports whether err is PVE refusing a request for want of a privilege.
+func IsPermissionRefused(err error) bool {
+	target, ok := errors.AsType[*api.HTTPError](err)
+
+	return ok && target.Code == http.StatusForbidden
 }

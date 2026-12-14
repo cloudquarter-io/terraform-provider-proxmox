@@ -44,6 +44,7 @@ type DatastoreFileListResponseBody struct {
 // DatastoreFileListResponseData contains the data from a datastore content list response.
 type DatastoreFileListResponseData struct {
 	ContentType    string  `json:"content"`
+	CreationTime   *int64  `json:"ctime,omitempty"`
 	FileFormat     string  `json:"format"`
 	FileSize       int64   `json:"size"`
 	ParentVolumeID *string `json:"parent,omitempty"`

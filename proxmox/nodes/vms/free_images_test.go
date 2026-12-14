@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/storage"
 )
 
 // fakeDatastore serves a datastore's content listing and the removal of its volumes. A removal answers as
@@ -131,7 +132,7 @@ func TestFreeImages_RemovesAnImageARemovalLeftBehind(t *testing.T) {
 
 	client := newFreeImagesClient(t, server.URL, 100)
 
-	err := client.FreeImages(t.Context(), []string{"nfs"}, func(string) bool { return true })
+	err := client.FreeImages(t.Context(), []string{"nfs"}, func(*storage.DatastoreFileListResponseData) bool { return true })
 	require.NoError(t, err)
 
 	volumes, removes := ds.state()
@@ -157,8 +158,8 @@ func TestFreeImages_RemovesOnlyTheVMsSelectedImages(t *testing.T) {
 
 	client := newFreeImagesClient(t, server.URL, 100)
 
-	err := client.FreeImages(t.Context(), []string{"nfs"}, func(volumeID string) bool {
-		return volumeID != diskVolume
+	err := client.FreeImages(t.Context(), []string{"nfs"}, func(image *storage.DatastoreFileListResponseData) bool {
+		return image.VolumeID != diskVolume
 	})
 	require.NoError(t, err)
 
@@ -193,8 +194,9 @@ func TestFreeImages_RefusedPermissionEndsAtOnce(t *testing.T) {
 
 	client := newFreeImagesClient(t, server.URL, 100)
 
-	err := client.FreeImages(ctx, []string{"nfs"}, func(string) bool { return true })
+	err := client.FreeImages(ctx, []string{"nfs"}, func(*storage.DatastoreFileListResponseData) bool { return true })
 	require.Error(t, err)
+	assert.True(t, IsPermissionRefused(err))
 
 	_, removes := ds.state()
 	assert.Equal(t, 1, removes[cloudInitVolume])
@@ -225,7 +227,7 @@ func TestFreeImages_ReportsTheImagesLeftWhenItsContextEnds(t *testing.T) {
 
 	client := newFreeImagesClient(t, server.URL, 100)
 
-	err := client.FreeImages(ctx, []string{"nfs"}, func(string) bool { return true })
+	err := client.FreeImages(ctx, []string{"nfs"}, func(*storage.DatastoreFileListResponseData) bool { return true })
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "still listed")
 

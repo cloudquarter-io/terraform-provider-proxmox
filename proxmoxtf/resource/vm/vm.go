@@ -2411,6 +2411,10 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 		cloneBody.PoolID = &poolID
 	}
 
+	if diags := vmFreeOrphanImagesBeforeClone(ctx, client, d, nodeName, cloneNodeName, cloneVMID, vmID, cloneDatastoreID); diags.HasError() {
+		return diags
+	}
+
 	var cloneDiags diag.Diagnostics
 
 	if cloneNodeName != "" && cloneNodeName != nodeName {
@@ -3481,6 +3485,26 @@ func vmCreateCustom(ctx context.Context, d *schema.ResourceData, m any) diag.Dia
 	hookScript := d.Get(mkHookScriptFileID).(string)
 	if len(hookScript) > 0 {
 		createBody.HookScript = &hookScript
+	}
+
+	createVolumes := []string{}
+	for _, device := range diskDeviceObjects {
+		if device != nil {
+			createVolumes = append(createVolumes, device.FileVolume)
+		}
+	}
+
+	if efiDisk != nil {
+		createVolumes = append(createVolumes, efiDisk.FileVolume)
+	}
+
+	if tpmState != nil {
+		createVolumes = append(createVolumes, tpmState.FileVolume)
+	}
+
+	diags := vmFreeOrphanImagesBeforeCreate(ctx, client, []string{nodeName}, vmID, volumeDatastores(createVolumes...))
+	if diags.HasError() {
+		return diags
 	}
 
 	customDiags := sdkresource.TaskResultDiags(client.Node(nodeName).VM(0).CreateVM(ctx, createBody), "VM create")
@@ -6810,7 +6834,13 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 					return er
 				}
 
-				if er := vmFreeLeftoverCloudInit(ctx, vmAPI, vmID, initializationDatastoreID); er != nil {
+				// The update's context has no deadline: the removal is bounded by the update's timeout.
+				freeCtx, cancelFree := context.WithTimeout(ctx, time.Duration(d.Get(mkTimeoutMigrate).(int))*time.Second)
+				er := vmFreeLeftoverCloudInit(freeCtx, vmAPI, vmID, initializationDatastoreID)
+
+				cancelFree()
+
+				if er != nil {
 					return er
 				}
 

@@ -14,17 +14,24 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/cluster"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/cluster/replications"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/storage"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/vms"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/types"
 )
 
-// vmConfigVolumes returns the volumes the VM's config references, and the datastores they are on.
-func vmConfigVolumes(vmConfig *vms.GetResponseData) (map[string]bool, []string) {
+// vmConfigVolumes returns the volumes of the VM's disks, EFI disk, TPM state and cloud-init drive, and the datastores
+// they are on. CD-ROMs other than the cloud-init drive hold no image of the VM.
+func vmConfigVolumes(vmConfig *vms.GetResponseData, vmID int) (map[string]bool, []string) {
 	volumes := map[string]bool{}
 	datastores := map[string]bool{}
 
@@ -39,9 +46,11 @@ func vmConfigVolumes(vmConfig *vms.GetResponseData) (map[string]bool, []string) 
 	}
 
 	for _, device := range vmConfig.StorageDevices {
-		if device != nil {
-			add(device.FileVolume)
+		if device == nil || (device.Media != nil && *device.Media == "cdrom" && !device.IsCloudInitDrive(vmID)) {
+			continue
 		}
+
+		add(device.FileVolume)
 	}
 
 	if vmConfig.EFIDisk != nil {
@@ -56,9 +65,11 @@ func vmConfigVolumes(vmConfig *vms.GetResponseData) (map[string]bool, []string) 
 }
 
 // vmFreeImagesBeforeDestroy removes the VM's disk images before PVE destroys the VM, while its config still holds the
-// VMID: see vms.Client.FreeImages. It removes those PVE's destroy would: the images the config references and, with
-// deleteUnreferenced, the VM's other images on the same datastores. PVE refuses to destroy a protected VM, and an
-// HA-managed one without purge, and a template's images may back other VMs' disks: those are left to the destroy.
+// VMID: see vms.Client.FreeImages. It removes what the destroy would: the VM's images on the datastores its config
+// uses, referenced or not. It leaves everything to the destroy, as before, when PVE would refuse to destroy the VM (a
+// protected or locked VM; an HA-managed or replicated one without purge), when a template's images may back other
+// VMs' disks, when unreferenced images are to be kept, and when it cannot tell or is not allowed. It returns an error
+// only when its context ended, which the destroy would then fail on too.
 func vmFreeImagesBeforeDestroy(
 	ctx context.Context,
 	client proxmox.Client,
@@ -67,17 +78,33 @@ func vmFreeImagesBeforeDestroy(
 	purge bool,
 	deleteUnreferenced bool,
 ) diag.Diagnostics {
+	if !deleteUnreferenced {
+		return nil
+	}
+
+	leaveToDestroy := func(why string, err error) diag.Diagnostics {
+		fields := map[string]any{"vm_id": vmID, "reason": why}
+		if err != nil {
+			fields["error"] = err.Error()
+		}
+
+		tflog.Warn(ctx, "leaving the removal of the VM's disk images to its destroy", fields)
+
+		return nil
+	}
+
 	vmConfig, err := vmAPI.GetVM(ctx)
 	if err != nil {
 		if errors.Is(err, api.ErrResourceDoesNotExist) {
 			return nil
 		}
 
-		return diag.FromErr(err)
+		return leaveToDestroy("reading the VM's config failed", err)
 	}
 
 	if (vmConfig.Template != nil && bool(*vmConfig.Template)) ||
-		(vmConfig.DeletionProtection != nil && bool(*vmConfig.DeletionProtection)) {
+		(vmConfig.DeletionProtection != nil && bool(*vmConfig.DeletionProtection)) ||
+		(vmConfig.Lock != nil && *vmConfig.Lock != "") {
 		return nil
 	}
 
@@ -87,21 +114,32 @@ func vmFreeImagesBeforeDestroy(
 			Name: strconv.Itoa(vmID),
 		})
 		if err != nil {
-			return diag.FromErr(fmt.Errorf("failed to check HA status for VM %d: %w", vmID, err))
+			return leaveToDestroy("checking the VM's HA state failed", err)
 		}
 
 		if haManaged {
 			return nil
 		}
+
+		jobs, err := client.Cluster().Replication("").GetReplications(ctx)
+		if err != nil {
+			return leaveToDestroy("listing the replication jobs failed", err)
+		}
+
+		if slices.ContainsFunc(jobs, func(job replications.ReplicationData) bool { return job.Guest == int64(vmID) }) {
+			return nil
+		}
 	}
 
-	referenced, datastores := vmConfigVolumes(vmConfig)
+	_, datastores := vmConfigVolumes(vmConfig, vmID)
 
-	err = vmAPI.FreeImages(ctx, datastores, func(volumeID string) bool {
-		return deleteUnreferenced || referenced[volumeID]
-	})
+	err = vmAPI.FreeImages(ctx, datastores, func(*storage.DatastoreFileListResponseData) bool { return true })
 	if err != nil {
-		return diag.FromErr(err)
+		if ctx.Err() != nil {
+			return diag.FromErr(err)
+		}
+
+		return leaveToDestroy("removing the VM's disk images failed", err)
 	}
 
 	return nil
@@ -109,22 +147,156 @@ func vmFreeImagesBeforeDestroy(
 
 // vmFreeLeftoverCloudInit removes the VM's cloud-init images on the datastore that its config no longer references,
 // before a cloud-init drive is added there: a removal of the previous drive that PVE timed out on leaves its image,
-// and the new drive cannot be created while it is there. See vms.Client.FreeImages.
+// and the new drive cannot be created while it is there. See vms.Client.FreeImages. When it cannot, the drive is
+// added as before.
 func vmFreeLeftoverCloudInit(ctx context.Context, vmAPI *vms.Client, vmID int, datastoreID string) diag.Diagnostics {
 	vmConfig, err := vmAPI.GetVM(ctx)
 	if err != nil {
 		return diag.FromErr(err)
 	}
 
-	referenced, _ := vmConfigVolumes(vmConfig)
+	referenced, _ := vmConfigVolumes(vmConfig, vmID)
 	cloudInitImage := fmt.Sprintf("vm-%d-cloudinit", vmID)
 
-	err = vmAPI.FreeImages(ctx, []string{datastoreID}, func(volumeID string) bool {
-		return strings.Contains(volumeID, cloudInitImage) && !referenced[volumeID]
+	err = vmAPI.FreeImages(ctx, []string{datastoreID}, func(image *storage.DatastoreFileListResponseData) bool {
+		return strings.Contains(image.VolumeID, cloudInitImage) && !referenced[image.VolumeID]
 	})
 	if err != nil {
-		return diag.FromErr(err)
+		if ctx.Err() != nil {
+			return diag.FromErr(err)
+		}
+
+		tflog.Warn(ctx, "leftover cloud-init images of the VM were not removed", map[string]any{
+			"vm_id": vmID,
+			"error": err.Error(),
+		})
 	}
 
 	return nil
+}
+
+// vmFreeOrphanImagesBeforeCreate removes, before a VM is cloned or created onto the VMID, the images of that VMID on
+// the datastores that are older than the check that no VM holds the VMID: PVE left them behind when it timed out
+// removing them, and creating the same image fails on them. A VM made under the VMID after the check has newer
+// images, which are kept, as is an image whose storage reports no creation time. The nodes are those whose view of the
+// datastores the VM's images are created through, the first one giving the time. When it cannot, the VM is made as
+// before.
+func vmFreeOrphanImagesBeforeCreate(
+	ctx context.Context,
+	client proxmox.Client,
+	nodeNames []string,
+	vmID int,
+	datastores []string,
+) diag.Diagnostics {
+	if len(datastores) == 0 || len(nodeNames) == 0 {
+		return nil
+	}
+
+	nodeTime, err := client.Node(nodeNames[0]).GetTime(ctx)
+	if err != nil {
+		tflog.Warn(ctx, "could not read the node's time; leftover images of the VMID are not removed", map[string]any{
+			"vm_id": vmID,
+			"error": err.Error(),
+		})
+
+		return nil
+	}
+
+	createdBefore := time.Time(nodeTime.UTCTime).Unix()
+
+	_, err = client.Cluster().GetVMNodeName(ctx, vmID)
+	if err == nil {
+		return nil
+	}
+
+	if !errors.Is(err, cluster.ErrVMDoesNotExist) {
+		tflog.Warn(ctx, "could not check that no VM holds the VMID; its leftover images are not removed", map[string]any{
+			"vm_id": vmID,
+			"error": err.Error(),
+		})
+
+		return nil
+	}
+
+	for _, nodeName := range nodeNames {
+		err = client.Node(nodeName).VM(vmID).FreeImages(ctx, datastores, func(image *storage.DatastoreFileListResponseData) bool {
+			return image.CreationTime != nil && *image.CreationTime < createdBefore
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return diag.FromErr(err)
+			}
+
+			tflog.Warn(ctx, "leftover images of the VMID were not removed before the VM was made", map[string]any{
+				"vm_id": vmID,
+				"node":  nodeName,
+				"error": err.Error(),
+			})
+		}
+	}
+
+	return nil
+}
+
+// volumeDatastores returns the datastores of the volumes, each once and in order. A volume is a volume ID or a new
+// volume's "<datastore>:<size>"; one without a datastore is skipped.
+func volumeDatastores(fileVolumes ...string) []string {
+	datastores := map[string]bool{}
+
+	for _, fileVolume := range fileVolumes {
+		if datastoreID, _, found := strings.Cut(fileVolume, ":"); found && datastoreID != "" {
+			datastores[datastoreID] = true
+		}
+	}
+
+	return slices.Sorted(maps.Keys(datastores))
+}
+
+// vmFreeOrphanImagesBeforeClone runs vmFreeOrphanImagesBeforeCreate for a clone of VM cloneVMID onto vmID: on the
+// clone's target datastore, or the source VM's datastores when it has none, and the cloud-init drive's datastore,
+// through the target node and the source node.
+func vmFreeOrphanImagesBeforeClone(
+	ctx context.Context,
+	client proxmox.Client,
+	d *schema.ResourceData,
+	nodeName string,
+	cloneNodeName string,
+	cloneVMID int,
+	vmID int,
+	cloneDatastoreID string,
+) diag.Diagnostics {
+	nodeNames := []string{nodeName}
+	sourceNodeName := nodeName
+
+	if cloneNodeName != "" && cloneNodeName != nodeName {
+		nodeNames = append(nodeNames, cloneNodeName)
+		sourceNodeName = cloneNodeName
+	}
+
+	volumes := []string{}
+
+	if cloneDatastoreID != "" {
+		volumes = append(volumes, cloneDatastoreID+":")
+	} else {
+		sourceConfig, err := client.Node(sourceNodeName).VM(cloneVMID).GetVM(ctx)
+		if err != nil {
+			tflog.Warn(ctx, "could not read the source VM's config; leftover images of the VMID are not removed", map[string]any{
+				"vm_id": vmID,
+				"error": err.Error(),
+			})
+
+			return nil
+		}
+
+		sourceVolumes, _ := vmConfigVolumes(sourceConfig, cloneVMID)
+		volumes = slices.AppendSeq(volumes, maps.Keys(sourceVolumes))
+	}
+
+	if initialization, ok := d.Get(mkInitialization).([]any); ok && len(initialization) > 0 && initialization[0] != nil {
+		if datastoreID, _ := initialization[0].(map[string]any)[mkInitializationDatastoreID].(string); datastoreID != "" {
+			volumes = append(volumes, datastoreID+":")
+		}
+	}
+
+	return vmFreeOrphanImagesBeforeCreate(ctx, client, nodeNames, vmID, volumeDatastores(volumes...))
 }
