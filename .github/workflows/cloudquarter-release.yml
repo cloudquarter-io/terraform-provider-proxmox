@@ -28,8 +28,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          # The newest patch release of the Go line go.mod names, as the upstream
-          # release is built: go.mod's own "go 1.26.0" would pin the first one.
+          # The newest patch release of the Go line go.mod names: go.mod's own
+          # "go 1.26.0" would pin the first one.
           go-version: "1.26"
           check-latest: true
           cache-dependency-path: "**/*.sum"

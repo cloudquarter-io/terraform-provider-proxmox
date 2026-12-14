@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -317,14 +316,27 @@ func TestWaitForTask_SurvivesStatusPollsWithoutResponse(t *testing.T) {
 	assert.Greater(t, polls.Load(), int32(unanswered))
 }
 
+// attemptsPerPoll is how many times one status poll sends its GET before it gives up on a connection error.
+const attemptsPerPoll = 3
+
 // TestWaitForTask_TimeoutNamesTheFailedStatusPoll verifies that a wait that times out while its status polls
-// get no response says so, and does not read as a task that was still running.
+// get no response says so, and does not read as a task that was still running. The deadline arrives during the
+// second poll, which must not erase what the first one found.
 func TestWaitForTask_TimeoutNamesTheFailedStatusPoll(t *testing.T) {
 	t.Parallel()
+
+	ctx, expire := context.WithCancelCause(t.Context())
+	defer expire(nil)
+
+	var requests atomic.Int32
 
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/"+testUPID+"/status", func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) > attemptsPerPoll {
+			expire(context.DeadlineExceeded)
+		}
+
 		dropConnection(t, w)
 	})
 
@@ -333,11 +345,76 @@ func TestWaitForTask_TimeoutNamesTheFailedStatusPoll(t *testing.T) {
 
 	client := newTestClient(t, server.URL)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
-	defer cancel()
-
 	result := client.WaitForTask(ctx, testUPID)
 	require.Error(t, result.Err())
 	assert.Contains(t, result.Err().Error(), "timeout while waiting for task")
 	assert.Contains(t, result.Err().Error(), "its last status poll failed")
+}
+
+// TestWaitForTask_TimeoutOfARunningTaskNamesNoFailedPoll verifies that a task that outlives its wait is reported
+// as such when its status was polled last with an answer, whatever an earlier poll ran into.
+func TestWaitForTask_TimeoutOfARunningTaskNamesNoFailedPoll(t *testing.T) {
+	t.Parallel()
+
+	ctx, expire := context.WithCancelCause(t.Context())
+	defer expire(nil)
+
+	var requests atomic.Int32
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/"+testUPID+"/status", func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		if n <= attemptsPerPoll {
+			dropConnection(t, w)
+			return
+		}
+
+		// The poll after the first answered one is the last: the deadline arrives with it.
+		if n > attemptsPerPoll+1 {
+			expire(context.DeadlineExceeded)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		writeJSON(w, map[string]any{
+			"data": map[string]any{
+				"status": "running",
+			},
+		})
+	})
+
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+
+	client := newTestClient(t, server.URL)
+
+	result := client.WaitForTask(ctx, testUPID)
+	require.Error(t, result.Err())
+	assert.Contains(t, result.Err().Error(), "timeout while waiting for task")
+	assert.NotContains(t, result.Err().Error(), "its last status poll failed")
+}
+
+// TestWaitForTask_HTTPErrorEndsTheWait verifies that a status poll PVE answers with an error still ends the wait
+// at once: only a poll without a response is repeated.
+func TestWaitForTask_HTTPErrorEndsTheWait(t *testing.T) {
+	t.Parallel()
+
+	var requests atomic.Int32
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/"+testUPID+"/status", func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Error(w, "no such task", http.StatusInternalServerError)
+	})
+
+	server := httptest.NewTLSServer(mux)
+	defer server.Close()
+
+	client := newTestClient(t, server.URL)
+
+	result := client.WaitForTask(t.Context(), testUPID)
+	require.Error(t, result.Err())
+	assert.Contains(t, result.Err().Error(), "error while waiting for task")
+	assert.Equal(t, int32(1), requests.Load(), "a poll that PVE answered must not be repeated")
 }
