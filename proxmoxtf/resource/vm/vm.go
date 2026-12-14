@@ -2707,6 +2707,10 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 			return err
 		}
 
+		if err := vmFreeLeftoverCloudInit(ctx, vmAPI, vmID, initializationDatastoreID); err != nil {
+			return err
+		}
+
 		updateBody.CloudInitConfig = vmGetCloudInitConfig(d)
 
 		// The cloud-init file ids are ForceNew, so a clone is the only place where a value inherited from
@@ -6806,6 +6810,10 @@ func vmUpdate(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 					return er
 				}
 
+				if er := vmFreeLeftoverCloudInit(ctx, vmAPI, vmID, initializationDatastoreID); er != nil {
+					return er
+				}
+
 				fileVolume = fmt.Sprintf("%s:cloudinit", initializationDatastoreID)
 			} else {
 				fileVolume = existingDevice.FileVolume
@@ -7734,6 +7742,10 @@ func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnosti
 
 	purge := d.Get(mkPurgeOnDestroy).(bool)
 	deleteUnreferencedDisks := d.Get(mkDeleteUnreferencedDisksOnDestroy).(bool)
+
+	if diags := vmFreeImagesBeforeDestroy(ctx, client, vmAPI, vmID, purge, deleteUnreferencedDisks); diags.HasError() {
+		return diags
+	}
 
 	deleteResult := vmAPI.DeleteVM(ctx, purge, deleteUnreferencedDisks)
 	if errors.Is(deleteResult.Err(), api.ErrResourceDoesNotExist) {
