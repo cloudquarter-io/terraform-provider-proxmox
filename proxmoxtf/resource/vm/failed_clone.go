@@ -39,8 +39,8 @@ func vmCloneFoundMade(foundMade *bool) retry.Option {
 // the half-made VM as a tainted resource, which only a destroy and a new create clear. Instead it removes the VM the
 // clone made on vmID, without leaving its disk images, and clears the resource's ID, so that the next create clones
 // afresh; the create still fails with createDiags. It keeps the VM and the ID, adding an error that says why, when the
-// clone was found made rather than seen made, when an HA resource references the VM or it is protected, and when the
-// removal fails or its outcome is unknown. Every step is bounded by ctx.
+// clone was found made rather than seen made, when an HA resource references the VM, when it is protected or locked,
+// and when the removal fails or its outcome is unknown. Every step is bounded by ctx.
 func vmRemoveFailedClone(
 	ctx context.Context,
 	client proxmox.Client,
@@ -104,6 +104,12 @@ func vmRemoveClone(
 	// PVE refuses to destroy a protected VM.
 	if vmConfig.DeletionProtection != nil && bool(*vmConfig.DeletionProtection) {
 		return diag.Errorf("VM %d is protected", vmID)
+	}
+
+	// PVE refuses to destroy a locked VM too. A VM still migrating can also leave the node before the destroy reaches
+	// it, which would answer as for a VM already destroyed.
+	if vmConfig.Lock != nil && *vmConfig.Lock != "" {
+		return diag.Errorf("VM %d is locked (%s)", vmID, *vmConfig.Lock)
 	}
 
 	status, err := vmAPI.GetVMStatus(ctx)

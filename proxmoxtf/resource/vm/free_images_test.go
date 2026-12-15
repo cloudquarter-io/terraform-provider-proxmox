@@ -48,8 +48,9 @@ type freeTestVolume struct {
 }
 
 // fakePVE serves node pve with VM 100, datastore nfs (seen from any node), the cluster's HA and replication state and
-// VMID check, a stop, config update and destroy of VM 100, and a clone of VM 9000 (from any node) and a create, which
-// fail unless cloneConfig makes the clone. Each removal, stop, destroy, clone and create is recorded in order.
+// VMID check, a stop, config update, migration and destroy of VM 100, and a clone of VM 9000 (from any node) and a
+// create, which fail unless cloneConfig makes the clone. Each request that removes an image or changes a VM is recorded
+// in order.
 type fakePVE struct {
 	mu          sync.Mutex
 	config      map[string]any // nil: no VM 100
@@ -57,7 +58,7 @@ type fakePVE struct {
 	replicated  bool
 	refuseFree  bool
 	volumes     map[string]freeTestVolume
-	removed     []string // volume IDs, and "stop", "destroy", "clone" or "create" for each such request, in order
+	removed     []string // volume IDs, and the kind of each other request that changes a VM, in order
 	isoListings int
 	// heldFrom, when above 0, is the check of the VMID from which PVE finds it held while no VM 100 is configured on
 	// pve, as it does for a VM elsewhere in the cluster that the token cannot see.
@@ -90,8 +91,9 @@ type fakePVE struct {
 	destroyQuery url.Values
 	// migrateFails is the exit status of every migration of VM 100, recorded as "migrate", which leaves the VM on pve.
 	migrateFails string
-	// migrateStalls leaves every migration of VM 100 unanswered until the client gives up on it.
-	migrateStalls bool
+	// migrateStalls leaves every migration of VM 100 unanswered until the client gives up on it; with migrateLocks, the
+	// migration runs on meanwhile, holding the VM's lock.
+	migrateStalls, migrateLocks bool
 }
 
 func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
@@ -169,6 +171,10 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	mux.HandleFunc("POST /api2/json/nodes/pve/qemu/100/migrate", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.removed = append(f.removed, "migrate")
+
+		if f.migrateLocks {
+			f.config["lock"] = "migrate"
+		}
 		f.mu.Unlock()
 
 		if f.migrateStalls {

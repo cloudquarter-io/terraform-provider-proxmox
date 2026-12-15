@@ -203,7 +203,7 @@ func isImage(removal string) bool {
 
 // TestVMCreateClone_RemovesTheVMWhenItsMigrateFails verifies that a clone made on the source node, to be migrated to
 // the target node as its storage is not shared, is removed from the source node when its migration fails, also at the
-// create's deadline, and leaves no resource ID.
+// create's deadline, and leaves no resource ID; and that a VM whose migration still runs is kept, with its ID.
 func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 	t.Parallel()
 
@@ -212,11 +212,21 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 	tests := []struct {
 		name          string
 		migrateStalls bool
+		migrateLocks  bool
 		timeoutClone  int
 		wantFailure   string
+		wantKept      string // the reason the VM is kept, "" when it is removed
 	}{
 		{name: "the migrate fails", wantFailure: migrateFails},
 		{name: "the create's deadline passes", migrateStalls: true, timeoutClone: 5, wantFailure: "context deadline exceeded"},
+		{
+			name:          "the migration still runs at the create's deadline",
+			migrateStalls: true,
+			migrateLocks:  true,
+			timeoutClone:  5,
+			wantFailure:   "context deadline exceeded",
+			wantKept:      "VM 100 is locked (migrate)",
+		},
 	}
 
 	for _, tt := range tests {
@@ -231,6 +241,7 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 				},
 				migrateFails:  migrateFails,
 				migrateStalls: tt.migrateStalls,
+				migrateLocks:  tt.migrateLocks,
 				volumes:       map[string]freeTestVolume{},
 			}
 			_, apiClient := pve.serve(t)
@@ -251,13 +262,25 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 
 			diags := vmCreate(t.Context(), d, config)
 			require.True(t, diags.HasError(), "the migrate fails")
-			assert.Contains(t, diagsText(diags), tt.wantFailure, "the create's own failure is returned")
 
-			assert.Equal(t, []string{"clone", "migrate", freeTestDisk, "destroy"}, pve.removals())
+			text := diagsText(diags)
+			assert.Contains(t, text, tt.wantFailure, "the create's own failure is returned")
 
 			pve.mu.Lock()
 			vmExists := pve.config != nil
 			pve.mu.Unlock()
+
+			if tt.wantKept != "" {
+				assert.Equal(t, []string{"clone", "migrate"}, pve.removals())
+				assert.Equal(t, "100", d.Id(), "the kept VM keeps the resource's ID")
+				assert.True(t, vmExists, "VM 100 is kept")
+				assert.Contains(t, text, "VM 100 may be left after the create failed")
+				assert.Contains(t, text, tt.wantKept)
+
+				return
+			}
+
+			assert.Equal(t, []string{"clone", "migrate", freeTestDisk, "destroy"}, pve.removals())
 
 			assert.Empty(t, d.Id(), "the VM is removed, so the resource has no ID")
 			assert.False(t, vmExists, "VM 100 is destroyed on the source node")
