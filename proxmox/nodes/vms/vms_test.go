@@ -15,11 +15,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/retry"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/types"
 )
 
@@ -119,12 +121,13 @@ func (n onNode) ExpandPath(path string) string {
 
 // sent is what the fake PVE does with one write.
 type sent struct {
-	runs   bool   // the write forks a task
-	exit   string // how the task ends
-	answer int    // what the client is answered, 0 for OK with the task's ID
+	runs    bool   // the write forks a task
+	exit    string // how the task ends
+	answer  int    // what the client is answered, 0 for OK with the task's ID
+	message string // the message of an answer that is not OK
 }
 
-// fakeVMWrites is a PVE node that runs a VM's starts and resizes in tasks. As in PVE, a start's
+// fakeVMWrites is a PVE node that runs a VM's starts, resizes and clones in tasks. As in PVE, a start's
 // task finds the VM running.
 type fakeVMWrites struct {
 	t *testing.T
@@ -166,7 +169,7 @@ func (f *fakeVMWrites) write(route, kind string) http.HandlerFunc {
 
 		if s.answer != 0 {
 			w.WriteHeader(s.answer)
-			assert.NoError(f.t, json.NewEncoder(w).Encode(map[string]any{"data": nil}))
+			assert.NoError(f.t, json.NewEncoder(w).Encode(map[string]any{"data": nil, "message": s.message}))
 
 			return
 		}
@@ -183,6 +186,7 @@ func (f *fakeVMWrites) client(t *testing.T) *Client {
 	for route, kind := range map[string]string{
 		"POST /api2/json/nodes/pve/qemu/100/status/start": "qmstart",
 		"PUT /api2/json/nodes/pve/qemu/100/resize":        "resize",
+		"POST /api2/json/nodes/pve/qemu/100/clone":        "qmclone",
 	} {
 		mux.HandleFunc(route, f.write(route, kind))
 	}
@@ -305,6 +309,106 @@ func TestVMWriteWhoseAnswerWasLost(t *testing.T) {
 			}
 
 			err := tt.call(t.Context(), f.client(t))
+
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.wantRequests, f.requests[tt.route])
+		})
+	}
+}
+
+// TestVMWriteWhoseWorkerDidNotStart checks that a clone and a start whose worker PVE did not start are sent again past
+// their retries, and that what the write sent again then finds is not taken for the earlier write's doing.
+func TestVMWriteWhoseWorkerDidNotStart(t *testing.T) {
+	t.Parallel()
+
+	const (
+		start = "POST /api2/json/nodes/pve/qemu/100/status/start"
+		clone = "POST /api2/json/nodes/pve/qemu/100/clone"
+	)
+
+	notStarted := func(message string) sent {
+		return sent{answer: http.StatusInternalServerError, message: message + "\n"}
+	}
+
+	cloneVM := func(ctx context.Context, c *Client) error {
+		return c.CloneVM(ctx, 1, &CloneRequestBody{VMIDNew: 101}, retry.WithBaseDelay(time.Millisecond)).Err()
+	}
+
+	tests := []struct {
+		name         string
+		route        string
+		writes       []sent
+		running      bool // the VM runs before the first write
+		call         func(ctx context.Context, c *Client) error
+		wantErr      string
+		wantRequests int
+	}{
+		{
+			name:  "clone",
+			route: clone,
+			writes: []sent{
+				notStarted("unable to fork worker - Resource temporarily unavailable"),
+				notStarted("got no worker upid - start worker failed"),
+				notStarted("starting worker failed: unable to create output file '/var/log/pve/tasks/active' - No space left on device"),
+				notStarted("got strange worker upid ('UPID:pve:1' != 'UPID:pve:2') - start worker failed"),
+				{runs: true, exit: "OK"},
+			},
+			call:         cloneVM,
+			wantRequests: 5,
+		},
+		{
+			// the clone's worker makes its config, so a VM found on the ID is another's
+			name:  "clone that then finds the VM made",
+			route: clone,
+			writes: []sent{
+				notStarted("got no worker upid - start worker failed"),
+				notStarted("unable to create VM 101: config file already exists"),
+			},
+			call:         cloneVM,
+			wantErr:      "already exists",
+			wantRequests: 2,
+		},
+		{
+			name:         "start",
+			route:        start,
+			writes:       []sent{notStarted("got no worker upid - start worker failed"), {runs: true, exit: "OK"}},
+			call:         func(ctx context.Context, c *Client) error { return c.StartVM(ctx, 60).Err() },
+			wantRequests: 2,
+		},
+		{
+			// PVE checks whether the VM runs inside the start's task, which the first start's worker did not run
+			name:         "start that then finds the VM running",
+			route:        start,
+			writes:       []sent{notStarted("got no worker upid - start worker failed"), {runs: true, exit: "OK"}},
+			running:      true,
+			call:         func(ctx context.Context, c *Client) error { return c.StartVM(ctx, 60).Err() },
+			wantErr:      "already running",
+			wantRequests: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := &fakeVMWrites{
+				t:        t,
+				tasks:    map[string]string{},
+				running:  tt.running,
+				writes:   map[string][]sent{tt.route: tt.writes},
+				requests: map[string]int{},
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+
+			err := tt.call(ctx, f.client(t))
 
 			if tt.wantErr != "" {
 				require.Error(t, err)

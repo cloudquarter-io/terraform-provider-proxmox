@@ -37,6 +37,8 @@ func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody, 
 		retry.WithAttempts(uint(retries)),
 		retry.WithBaseDelay(10 * time.Second),
 		retry.WithRetryIf(retry.IsTransientAPIError),
+		// PVE makes the clone's config inside its worker, so a clone whose worker did not start made nothing.
+		retry.WithResendIfNotStarted(retry.IsWorkerNotStarted),
 		retry.WithAlreadyDoneCheck(CloneTargetExists),
 	}, opts...)...)
 
@@ -46,7 +48,8 @@ func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody, 
 }
 
 // CloneTargetExists reports whether PVE refused a clone because a VM already holds its target VMID. CloneVM takes the
-// clone as made when an earlier dispatch of it failed, as that dispatch may have gone through.
+// clone as made when an earlier dispatch of it failed, as that dispatch may have gone through; not when its worker did
+// not start.
 func CloneTargetExists(err error) bool {
 	return retry.ErrorContains("already exists")(err)
 }
@@ -482,6 +485,7 @@ func (c *Client) StartVM(ctx context.Context, timeoutSec int) tasks.TaskResult {
 		retry.WithRetryIf(func(err error) bool {
 			return retry.IsNoWorkerUPID(err) || api.GotNoAnswer(err)
 		}),
+		retry.WithResendIfNotStarted(retry.IsWorkerNotStarted),
 		retry.WithAlreadyDoneTaskCheck(retry.ErrorContains(fmt.Sprintf("VM %d already running", c.VMID))),
 	)
 
@@ -511,6 +515,7 @@ func (c *Client) StartVM(ctx context.Context, timeoutSec int) tasks.TaskResult {
 func (c *Client) StartVMAsync(ctx context.Context, timeoutSec int) (*string, error) {
 	op := retry.NewAPICallOperation("VM start",
 		retry.WithRetryIf(retry.ErrorContains("got no worker upid")),
+		retry.WithResendIfNotStarted(retry.IsWorkerNotStarted),
 	)
 
 	var (

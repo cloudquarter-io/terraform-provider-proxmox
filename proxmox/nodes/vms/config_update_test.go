@@ -537,7 +537,9 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 		failList, failConfigRead, noDigestRead int
 		// noDeadline runs the update with a context that has no deadline.
 		noDeadline bool
-		wantErr    string
+		// untilEnd is whether the update is sent until the context ends.
+		untilEnd bool
+		wantErr  string
 		// wantErrToo is what else the error says, and wantErrNot what it must not.
 		wantErrToo, wantErrNot string
 		wantSent               int
@@ -754,11 +756,26 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 			wantRan:  1,
 		},
 		{
-			name:     "an update whose task the node killed before it ran fails with its error",
+			name:     "an update whose task the node killed before it ran is sent again until the context ends",
 			copies:   []fakeCopy{{startError: fakeStartLogError}},
+			untilEnd: true,
 			wantErr:  fakeStartLogError,
-			wantSent: 3,
+			wantSent: 600,
 			wantRan:  0,
+		},
+		{
+			name:       "an update whose task the node killed before it ran fails with its error, without a deadline",
+			copies:     []fakeCopy{{startError: fakeStartLogError}},
+			noDeadline: true,
+			wantErr:    fakeStartLogError,
+			wantSent:   3,
+			wantRan:    0,
+		},
+		{
+			name:     "an update whose task the node could not fork is sent again",
+			copies:   []fakeCopy{{startError: "unable to fork worker - Resource temporarily unavailable"}, {}},
+			wantSent: 2,
+			wantRan:  1,
 		},
 		{
 			name:     "an update that never reached the node within the retries is sent again past them",
@@ -889,9 +906,10 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 			// the copies sent again fail to start
 			name:       "an update whose copy found failed past the retries fails as unknown, with the failure, when its answer was lost",
 			copies:     []fakeCopy{{lostAnswer: true, fail: fakeNFSError, failsUnchanged: true, listAfter: 10 * time.Second}, {noWorker: true}},
+			untilEnd:   true,
 			wantErr:    unknownOutcome,
 			wantErrToo: fakeNFSError,
-			wantSent:   11,
+			wantSent:   600,
 			wantRan:    0,
 		},
 		{
@@ -1024,7 +1042,7 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 					// only an outcome no task shows is unknown, and waits until the context ends, if it has a deadline
 					unknown := strings.Contains(tt.wantErr, "is unknown")
 					assert.Equal(t, unknown, strings.Contains(err.Error(), "is unknown"), "failed as unknown")
-					assert.Equal(t, unknown && !tt.noDeadline, time.Since(start) >= 10*time.Minute,
+					assert.Equal(t, (unknown || tt.untilEnd) && !tt.noDeadline, time.Since(start) >= 10*time.Minute,
 						"waited until the context ended")
 
 					if tt.noDeadline {
@@ -1041,6 +1059,7 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 				defer f.mu.Unlock()
 
 				assert.Equal(t, tt.wantSent, f.sent, "copies sent")
+
 				assert.Equal(t, tt.wantRan, f.ran, "copies that changed the config")
 
 				if assert.Len(t, f.late, tt.wantLate+tt.wantLateRan, "late copies") {

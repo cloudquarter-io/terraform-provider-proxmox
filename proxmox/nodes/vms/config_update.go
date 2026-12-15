@@ -111,17 +111,28 @@ func (c *Client) newConfigUpdate(ctx context.Context, d *UpdateRequestBody) (*co
 	return &configUpdate{c: c, body: d, digest: digest, line: line, seen: seen}, nil
 }
 
-// run sends the update within the budget of an API call's retries, and waits for its outcome once a copy's is unseen.
+// run sends the update within the budget of an API call's retries, past it while a copy's task does not start, and
+// waits for its outcome once a copy's is unseen.
 func (u *configUpdate) run(ctx context.Context) error {
-	err := retry.NewAPICallOperation("VM config update", retry.WithRetryIf(func(err error) bool {
-		_, ok := errors.AsType[sendAgainError](err)
-		return ok
-	})).Do(ctx, func() error { return u.attempt(ctx) })
+	err := retry.NewAPICallOperation("VM config update",
+		retry.WithRetryIf(func(err error) bool {
+			_, ok := errors.AsType[sendAgainError](err)
+			return ok
+		}),
+		retry.WithResendIfNotStarted(u.notStarted),
+	).Do(ctx, func() error { return u.attempt(ctx) })
 	if err == nil || !u.lost {
 		return err
 	}
 
 	return u.await(ctx, err)
+}
+
+// notStarted reports whether err is a copy's answer that its task's worker did not start, so the copy never ran.
+func (u *configUpdate) notStarted(err error) bool {
+	again, ok := errors.AsType[sendAgainError](err)
+
+	return ok && u.c.answerOutcome(again.error) == copyNotRun && retry.IsWorkerNotStarted(again.error)
 }
 
 // attempt sends one copy, after looking for the task of a copy whose outcome is unseen.
@@ -328,9 +339,8 @@ func (c *Client) answerOutcome(err error) copyOutcome {
 	switch {
 	case strings.HasPrefix(httpErr.Message, checksumMismatch):
 		return copyRefused
-	case strings.HasPrefix(httpErr.Message, "starting worker failed: "),
-		strings.Contains(httpErr.Message, " - start worker failed"):
-		// fork_worker killed the task before it ran
+	case retry.IsWorkerNotStarted(errors.New(httpErr.Message)):
+		// fork_worker did not fork the task, or killed it before it ran
 		return copyNotRun
 	case strings.Contains(httpErr.Message, "/var/log/pve/tasks/"):
 		// fork_worker started the task and then failed to register it in the task list, by a lock timeout or else: the

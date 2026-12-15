@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -685,4 +686,200 @@ func TestDoTask_AlreadyDoneTaskAfterAnEarlierFailedDispatch(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, 3, dispatched)
+}
+
+// workerNotStartedAnswers returns the answers PVE's fork_worker gives when a request's worker did not start.
+func workerNotStartedAnswers() []string {
+	return []string{
+		"unable to fork worker - Resource temporarily unavailable",
+		"got no worker upid - start worker failed",
+		"starting worker failed: unable to create output file '/var/log/pve/tasks/active' - No space left on device",
+		"got strange worker upid ('UPID:pve:1' != 'UPID:pve:2') - start worker failed",
+	}
+}
+
+func TestIsWorkerNotStarted(t *testing.T) {
+	t.Parallel()
+
+	for _, answer := range workerNotStartedAnswers() {
+		assert.True(t, IsWorkerNotStarted(&api.HTTPError{Code: http.StatusInternalServerError, Message: answer}), answer)
+	}
+
+	assert.False(t, IsWorkerNotStarted(nil))
+	assert.False(t, IsWorkerNotStarted(errors.New("unable to create VM 100: config file already exists")))
+	assert.False(t, IsWorkerNotStarted(&api.HTTPError{Code: http.StatusInternalServerError}))
+}
+
+// TestDoTask_ResendIfNotStarted verifies that a dispatch whose worker did not start is sent again, past the attempts,
+// until it starts, and that a refusal after it is not taken for that dispatch having gone through.
+func TestDoTask_ResendIfNotStarted(t *testing.T) {
+	t.Parallel()
+
+	for _, answer := range workerNotStartedAnswers() {
+		t.Run(answer, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				defer cancel()
+
+				op := NewTaskOperation("test-op",
+					WithAttempts(1),
+					WithBaseDelay(10*time.Second),
+					WithRetryIf(IsTransientAPIError),
+					WithResendIfNotStarted(IsWorkerNotStarted),
+					WithAlreadyDoneCheck(ErrorContains("already exists")),
+				)
+
+				dispatched, waited := 0, 0
+				start := time.Now()
+
+				err := op.DoTask(ctx,
+					func() (*string, error) {
+						dispatched++
+						if dispatched <= 5 {
+							return nil, &api.HTTPError{Code: http.StatusInternalServerError, Message: answer}
+						}
+
+						return new("UPID:pve:1"), nil
+					},
+					func(_ context.Context, _ string) error {
+						waited++
+						return nil
+					},
+				)
+
+				require.NoError(t, err)
+				assert.Equal(t, 6, dispatched)
+				assert.Equal(t, 1, waited)
+				assert.Equal(t, 50*time.Second, time.Since(start), "sent again after the base delay")
+			})
+		})
+	}
+
+	t.Run("a refusal after it is final", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+			defer cancel()
+
+			op := NewTaskOperation("test-op",
+				WithAttempts(3),
+				WithRetryIf(IsTransientAPIError),
+				WithResendIfNotStarted(IsWorkerNotStarted),
+				WithAlreadyDoneCheck(ErrorContains("already exists")),
+			)
+
+			dispatched := 0
+
+			err := op.DoTask(ctx,
+				func() (*string, error) {
+					dispatched++
+					if dispatched == 1 {
+						return nil, &api.HTTPError{Code: http.StatusInternalServerError, Message: workerNotStartedAnswers()[1]}
+					}
+
+					return nil, errors.New("unable to create VM 100: config file already exists")
+				},
+				func(_ context.Context, _ string) error {
+					t.Fatal("no task was started")
+					return nil
+				},
+			)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "already exists")
+			assert.Equal(t, 2, dispatched)
+		})
+	})
+}
+
+// TestDoTask_ResendIfNotStartedUntilTheContextEnds verifies that a dispatch whose worker never starts is sent until the
+// context ends, and fails with why it stopped and with the last answer.
+func TestDoTask_ResendIfNotStartedUntilTheContextEnds(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
+		defer cancel()
+
+		op := NewTaskOperation("test-op",
+			WithAttempts(1),
+			WithBaseDelay(10*time.Second),
+			WithResendIfNotStarted(IsWorkerNotStarted),
+		)
+
+		dispatched := 0
+		start := time.Now()
+
+		err := op.DoTask(ctx,
+			func() (*string, error) {
+				dispatched++
+				return nil, &api.HTTPError{Code: http.StatusInternalServerError, Message: workerNotStartedAnswers()[0]}
+			},
+			func(_ context.Context, _ string) error { return nil },
+		)
+
+		require.Error(t, err)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Contains(t, err.Error(), workerNotStartedAnswers()[0])
+		assert.Equal(t, 10, dispatched)
+		assert.Equal(t, 95*time.Second, time.Since(start))
+	})
+}
+
+// TestDoTask_ResendIfNotStartedWithoutADeadline verifies that, under a context without a deadline, a dispatch whose
+// worker did not start takes the operation's attempts.
+func TestDoTask_ResendIfNotStartedWithoutADeadline(t *testing.T) {
+	t.Parallel()
+
+	op := NewTaskOperation("test-op",
+		WithAttempts(3),
+		WithBaseDelay(time.Millisecond),
+		WithRetryIf(IsTransientAPIError),
+		WithResendIfNotStarted(IsWorkerNotStarted),
+	)
+
+	dispatched := 0
+
+	err := op.DoTask(t.Context(),
+		func() (*string, error) {
+			dispatched++
+			return nil, &api.HTTPError{Code: http.StatusInternalServerError, Message: workerNotStartedAnswers()[1]}
+		},
+		func(_ context.Context, _ string) error { return nil },
+	)
+
+	require.Error(t, err)
+	assert.Equal(t, 3, dispatched)
+}
+
+// TestDo_ResendIfNotStarted verifies that a call whose worker did not start is sent again past the attempts.
+func TestDo_ResendIfNotStarted(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+
+		op := NewAPICallOperation("test-op",
+			WithAttempts(1),
+			WithResendIfNotStarted(IsWorkerNotStarted),
+		)
+
+		called := 0
+
+		err := op.Do(ctx, func() error {
+			called++
+			if called <= 4 {
+				return &api.HTTPError{Code: http.StatusInternalServerError, Message: workerNotStartedAnswers()[2]}
+			}
+
+			return nil
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, 5, called)
+	})
 }

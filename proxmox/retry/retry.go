@@ -3,6 +3,7 @@ package retry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -29,6 +30,8 @@ type Operation struct {
 	untilSucceeded bool
 	// beforeRedispatch runs before every dispatch but the first.
 	beforeRedispatch func(ctx context.Context)
+	// notStarted matches an answer that the request's worker did not start.
+	notStarted func(error) bool
 }
 
 // retryableTaskError marks a task failure that DoTask may dispatch again.
@@ -80,6 +83,14 @@ func WithBeforeRedispatch(fn func(ctx context.Context)) Option {
 	return func(o *Operation) { o.beforeRedispatch = fn }
 }
 
+// WithResendIfNotStarted makes DoTask and Do send a request again when its answer is an error matching notStarted: PVE
+// did not start the request's worker, so nothing of it ran. Under a context with a deadline, such a request is sent
+// again after the base delay until it starts or the context ends, using up no attempt; under one without, it takes the
+// operation's attempts. DoTask never takes it for a failed dispatch.
+func WithResendIfNotStarted(notStarted func(error) bool) Option {
+	return func(o *Operation) { o.notStarted = notStarted }
+}
+
 // IsTransientAPIError returns true for HTTP 5xx, "got no worker upid",
 // and "got timeout" errors.
 func IsTransientAPIError(err error) bool {
@@ -97,6 +108,19 @@ func IsTransientAPIError(err error) bool {
 // IsNoWorkerUPID reports whether err is PVE's "got no worker upid": the API call ran, but its task failed to start.
 func IsNoWorkerUPID(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "got no worker upid")
+}
+
+// IsWorkerNotStarted reports whether err is one of the errors PVE's fork_worker answers when the request's worker did
+// not start: the worker was not forked, or it was killed before it ran anything.
+func IsWorkerNotStarted(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	msg := err.Error()
+
+	return strings.Contains(msg, "unable to fork worker") || strings.Contains(msg, "got no worker upid") ||
+		strings.Contains(msg, "starting worker failed: ") || strings.Contains(msg, " - start worker failed")
 }
 
 // IsLockTimeout reports whether err is a PVE timeout waiting for a lock: lock_file for local files and non-shared
@@ -204,9 +228,9 @@ func (o *Operation) DoTask(
 
 		dispatched = true
 
-		taskID, err := dispatchFn()
+		taskID, err := o.dispatch(ctx, dispatchFn)
 
-		dispatchFailed = dispatchFailed || err != nil
+		dispatchFailed = dispatchFailed || (err != nil && !o.isNotStarted(err))
 		if err != nil {
 			if o.isAlreadyDone != nil && o.isAlreadyDone(err) {
 				// When every earlier dispatch went through, PVE is refusing the request.
@@ -240,6 +264,48 @@ func (o *Operation) DoTask(
 
 		return nil
 	})
+}
+
+// dispatch calls dispatchFn, and calls it again while its answer is that its worker did not start and the context's
+// deadline allows: see WithResendIfNotStarted.
+func (o *Operation) dispatch(ctx context.Context, dispatchFn func() (*string, error)) (*string, error) {
+	for {
+		taskID, err := dispatchFn()
+		if !o.isNotStarted(err) {
+			return taskID, err
+		}
+
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return taskID, err
+		}
+
+		tflog.Warn(ctx, "sending "+o.name+" again: its worker did not start", map[string]any{"error": err.Error()})
+
+		timer := time.NewTimer(o.baseDelay)
+
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+
+		timer.Stop()
+
+		// A context ends at its deadline, but may not show it yet.
+		if !time.Now().Before(deadline) {
+			<-ctx.Done()
+		}
+
+		if ctx.Err() != nil {
+			//nolint:wrapcheck // Unrecoverable only marks the error, which says what was not sent again
+			return nil, retrylib.Unrecoverable(fmt.Errorf("%s was not sent again before %w: %w", o.name, context.Cause(ctx), err))
+		}
+	}
+}
+
+// isNotStarted reports whether err is an answer that the request's worker did not start.
+func (o *Operation) isNotStarted(err error) bool {
+	return err != nil && o.notStarted != nil && o.notStarted(err)
 }
 
 // NewAPICallOperation creates an Operation for synchronous API calls that block
@@ -276,7 +342,10 @@ func (o *Operation) Do(ctx context.Context, fn func() error) error {
 	}
 
 	if o.retryIf != nil {
-		retryOpts = append(retryOpts, retrylib.RetryIf(o.retryIf))
+		// A custom RetryIf replaces retry-go's IsRecoverable check, so it has to be repeated here.
+		retryOpts = append(retryOpts, retrylib.RetryIf(func(err error) bool {
+			return retrylib.IsRecoverable(err) && o.retryIf(err)
+		}))
 	}
 
 	if o.logOnRetry {
@@ -289,7 +358,11 @@ func (o *Operation) Do(ctx context.Context, fn func() error) error {
 	}
 
 	//nolint:wrapcheck // errors from fn pass through intentionally
-	return retrylib.New(retryOpts...).Do(fn)
+	return retrylib.New(retryOpts...).Do(func() error {
+		_, err := o.dispatch(ctx, func() (*string, error) { return nil, fn() })
+
+		return err
+	})
 }
 
 // NewPollOperation creates an Operation for wait-for-condition polling loops
