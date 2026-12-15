@@ -12,6 +12,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -81,6 +82,8 @@ type fakePVE struct {
 	updateFails string
 	// destroyFails, when set, is the exit status of VM 100's destroy, which then leaves the VM.
 	destroyFails string
+	// destroyQuery is the query of VM 100's last destroy.
+	destroyQuery url.Values
 }
 
 func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
@@ -321,11 +324,12 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	const destroyUPID = "UPID:pve:00001234:00005678:6B200000:qmdestroy:100:root@pam:"
 
 	// The destroy's path ends in a slash: its parameters are a query on "<vm>/".
-	mux.HandleFunc("DELETE /api2/json/nodes/pve/qemu/100/{$}", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("DELETE /api2/json/nodes/pve/qemu/100/{$}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
 		f.removed = append(f.removed, "destroy")
+		f.destroyQuery = r.URL.Query()
 
 		if f.destroyFails != "" {
 			if f.tasks == nil {

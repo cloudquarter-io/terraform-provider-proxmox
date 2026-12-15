@@ -138,7 +138,13 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 
 			pve.mu.Lock()
 			vmExists := pve.config != nil
+			destroyQuery := pve.destroyQuery
 			pve.mu.Unlock()
+
+			if slices.Contains(removed, "destroy") {
+				assert.Equal(t, "0", destroyQuery.Get("purge"), "without purge, PVE refuses a VM that HA or replication references")
+				assert.Equal(t, "1", destroyQuery.Get("destroy-unreferenced-disks"), "PVE also destroys the VMID's images that the config does not reference")
+			}
 
 			if tt.wantKept == "" {
 				assert.Empty(t, d.Id(), "the VM is removed, so the resource has no ID")
