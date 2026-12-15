@@ -114,3 +114,34 @@ func TestIDGeneratorSequentialSkipsTakenIDsWithoutReuse(t *testing.T) {
 
 	require.Equal(t, []int{127, 130, 131, 132}, got)
 }
+
+// TestNextIDRejections verifies which of PVE's nextid rejections say a guest holds the ID, and which only that the ID
+// cannot be handed out.
+func TestNextIDRejections(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		reason    string
+		wantInUse bool
+		wantTaken bool
+	}{
+		{reason: "VM 100 already exists", wantInUse: true, wantTaken: true},
+		{reason: "guest ID 100 is already in use", wantInUse: true, wantTaken: true},
+		{reason: "guest ID 100 was used before", wantTaken: true},
+		{reason: "Permission check failed"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.reason, func(t *testing.T) {
+			t.Parallel()
+
+			err := fmt.Errorf("error retrieving next VM ID: %w", &api.HTTPError{
+				Code:    http.StatusBadRequest,
+				Message: "Parameter verification failed. (vmid: " + tt.reason + ")",
+			})
+
+			require.Equal(t, tt.wantInUse, IsIDInUse(err))
+			require.Equal(t, tt.wantTaken, IsIDTaken(err))
+		})
+	}
+}

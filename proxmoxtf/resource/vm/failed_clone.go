@@ -121,7 +121,7 @@ func vmRemoveClone(
 		}
 
 		if tried[heldOn] {
-			return append(diags, diag.Errorf("VM %d is still on node %s after its destroy", vmID, heldOn)...)
+			return append(diags, diag.Errorf("VM %d is still listed on node %s", vmID, heldOn)...)
 		}
 
 		nodeName = heldOn

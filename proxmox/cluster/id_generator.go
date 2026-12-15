@@ -177,7 +177,7 @@ func (g IDGenerator) nextFreeIDAfter(ctx context.Context, after int) (*int, erro
 }
 
 // IsIDTaken matches the nextid rejections of an unusable ID: one a guest holds (see IsIDInUse), and, since PVE 9.3,
-// one a guest held before, under the cluster's unique next-id option.
+// one a guest held before, under enforced next-id settings with the unique option.
 func IsIDTaken(err error) bool {
 	return IsIDInUse(err) || strings.Contains(err.Error(), "was used before")
 }

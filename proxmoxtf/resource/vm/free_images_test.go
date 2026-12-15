@@ -90,7 +90,7 @@ type fakePVE struct {
 	destroyGone bool
 	// destroyQuery is the query of VM 100's last destroy.
 	destroyQuery url.Values
-	// migrateFails is the exit status of every migration of VM 100, recorded as "migrate", which leaves the VM on pve.
+	// migrateFails is the exit status of every migration of VM 100, recorded as "migrate".
 	migrateFails string
 	// migrateStalls leaves every migration of VM 100 unanswered until the client gives up on it; with migrateLocks, the
 	// migration runs on meanwhile, holding the VM's lock.
@@ -99,9 +99,9 @@ type fakePVE struct {
 	migrateMoves string
 	// node is the node VM 100 is on, pve when empty. Every other node answers for VM 100 as for a VM it does not have.
 	node string
-	// destroyMoves, when set, is the node VM 100 moves to just before its first destroy reaches it, as when a migration
+	// destroyMoves are the nodes VM 100 moves to, one just before each of its destroys reaches it, as when a migration
 	// ends meanwhile.
-	destroyMoves string
+	destroyMoves []string
 	// hidden leaves VM 100 out of the cluster's resources, as for a VM the token cannot see.
 	hidden bool
 	// retired makes the check of a free VMID answer as PVE does for one a guest held before.
@@ -437,8 +437,8 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 
 		f.destroyQuery = r.URL.Query()
 
-		if f.destroyMoves != "" {
-			f.node, f.destroyMoves = f.destroyMoves, ""
+		if len(f.destroyMoves) > 0 {
+			f.node, f.destroyMoves = f.destroyMoves[0], f.destroyMoves[1:]
 		}
 
 		if f.vmMissing(t, w, node) {

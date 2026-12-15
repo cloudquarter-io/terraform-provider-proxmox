@@ -204,7 +204,8 @@ func isImage(removal string) bool {
 // TestVMCreateClone_RemovesTheVMWhenItsMigrateFails verifies that a clone made on the source node, to be migrated to
 // the target node as its storage is not shared, is removed from the source node when its migration fails, also at the
 // create's deadline, and leaves no resource ID; that a VM the migration moved to the target node meanwhile is removed
-// there; and that a VM whose migration still runs, or that moved where the client cannot see it, is kept, with its ID.
+// there; and that a VM whose migration still runs, that moved where the client cannot see it, or that is still listed on
+// a node it was destroyed on, is kept, with its ID.
 func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 	t.Parallel()
 
@@ -217,7 +218,7 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 		migrateStalls bool
 		migrateMoves  string
 		migrateLocks  bool
-		destroyMoves  string
+		destroyMoves  []string
 		hidden        bool
 		retired       bool
 		timeoutClone  int
@@ -251,7 +252,7 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 		{
 			name:          "the migration ends as the destroy is sent",
 			migrateStalls: true,
-			destroyMoves:  "pve2",
+			destroyMoves:  []string{"pve2"},
 			timeoutClone:  5,
 			wantFailure:   "context deadline exceeded",
 			wantRemovals:  append(slices.Clone(removed), "destroy on pve2"),
@@ -265,12 +266,19 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 		{
 			name:          "the migration ends as the destroy is sent, on a node the client cannot see",
 			migrateStalls: true,
-			destroyMoves:  "pve2",
+			destroyMoves:  []string{"pve2"},
 			hidden:        true,
 			timeoutClone:  5,
 			wantFailure:   "context deadline exceeded",
 			wantRemovals:  removed,
 			wantKept:      "VM 100 is held on a node the client cannot see",
+		},
+		{
+			name:         "the VM moves back to a node it was destroyed on",
+			destroyMoves: []string{"pve2", "pve"},
+			wantFailure:  migrateFails,
+			wantRemovals: append(slices.Clone(removed), "destroy on pve2"),
+			wantKept:     "VM 100 is still listed on node pve",
 		},
 	}
 
