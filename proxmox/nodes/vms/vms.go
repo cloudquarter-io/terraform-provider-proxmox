@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	retrylib "github.com/avast/retry-go/v5"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
@@ -561,99 +560,31 @@ const updateBackgroundDelay = 5
 type updateAsyncRequestBody struct {
 	*UpdateRequestBody
 
-	BackgroundDelay int     `url:"background_delay"`
-	Digest          *string `url:"digest,omitempty"`
+	BackgroundDelay int `url:"background_delay"`
 }
 
 // UpdateVM updates a virtual machine and waits for the update to finish.
 func (c *Client) UpdateVM(ctx context.Context, d *UpdateRequestBody) error {
-	// An update sent again may have run already, and running it twice can allocate a disk twice. Every copy sent after
-	// the first carries the config digest read before the first, which PVE checks before it forks the update and
-	// again under the config lock: once an earlier copy has changed the config, PVE refuses the later one. The update
-	// that changed it is then waited for: the one config update task of the VM that was not listed before the first
-	// copy and is no copy's own. Without the digest, an update whose answer was lost is not sent again.
-	digest, digestErr := c.configDigest(ctx)
-
-	known, listErr := c.configUpdateTasks(ctx)
-	if known == nil {
-		known = map[string]struct{}{}
-	}
-
-	// changedBy waits for the update that changed the config after a later copy was refused for it.
-	changedBy := func(ctx context.Context, refused error) error {
-		if listErr != nil {
-			return fmt.Errorf("%w; the VM's config update tasks could not be listed before the update: %w", refused, listErr)
-		}
-
-		upid, err := c.configUpdateTaskSince(ctx, known)
-		if err != nil {
-			return fmt.Errorf("%w; %w", refused, err)
-		}
-
-		known[*upid] = struct{}{}
-
-		return c.Tasks().WaitForTask(ctx, *upid).Err()
-	}
-
 	// PVE drops the synchronous PUT after 30 seconds while the update carries on. A worker that failed to start
 	// ("got no worker upid") is never run by PVE, so the request can be sent again.
 	op := retry.NewTaskOperation("VM config update",
 		retry.WithRetryIf(func(err error) bool {
-			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout") ||
-				(digestErr == nil && api.GotNoAnswer(err))
+			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout")
 		}),
 	)
 
-	sent := false
-
-	return op.DoTask(ctx,
-		func() (*string, error) {
-			var since *string
-			if sent && digestErr == nil {
-				since = &digest
-			}
-
-			sent = true
-
-			taskID, err := c.updateVM(ctx, d, since)
-			if taskID != nil {
-				known[*taskID] = struct{}{}
-			}
-
-			if isChecksumMismatch(err) {
-				if err := changedBy(ctx, err); err != nil {
-					return nil, retrylib.Unrecoverable(err)
-				}
-
-				// no task ID: the update is done
-				return nil, nil
-			}
-
-			return taskID, err
-		},
-		func(ctx context.Context, taskID string) error {
-			err := c.Tasks().WaitForTask(ctx, taskID).Err()
-			if isChecksumMismatch(err) {
-				return changedBy(ctx, err)
-			}
-
-			return err
-		},
-	)
+	return c.Tasks().DoTask(ctx, op,
+		func() (*string, error) { return c.UpdateVMAsync(ctx, d) },
+	).Err()
 }
 
 // UpdateVMAsync updates a virtual machine asynchronously. It returns no task ID when the update has already finished.
 func (c *Client) UpdateVMAsync(ctx context.Context, d *UpdateRequestBody) (*string, error) {
-	return c.updateVM(ctx, d, nil)
-}
-
-// updateVM sends an update that PVE refuses when the VM's config digest is not digest, if given.
-func (c *Client) updateVM(ctx context.Context, d *UpdateRequestBody, digest *string) (*string, error) {
 	resBody := &UpdateAsyncResponseBody{}
 
 	// Without the delay a quick update's worker exits during a later request and can break that request's own
 	// worker start ("got no worker upid").
-	reqBody := &updateAsyncRequestBody{UpdateRequestBody: d, BackgroundDelay: updateBackgroundDelay, Digest: digest}
+	reqBody := &updateAsyncRequestBody{UpdateRequestBody: d, BackgroundDelay: updateBackgroundDelay}
 
 	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("config"), reqBody, resBody)
 	if err != nil {
@@ -661,81 +592,6 @@ func (c *Client) updateVM(ctx context.Context, d *UpdateRequestBody, digest *str
 	}
 
 	return resBody.Data, nil
-}
-
-// isChecksumMismatch reports whether PVE refused an update because the VM's config digest is not the one it was sent.
-func isChecksumMismatch(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "checksum mismatch")
-}
-
-// configDigest returns the digest of the VM's config.
-func (c *Client) configDigest(ctx context.Context) (string, error) {
-	resBody := &struct {
-		Data *struct {
-			Digest string `json:"digest"`
-		} `json:"data"`
-	}{}
-
-	err := c.DoRequest(ctx, http.MethodGet, c.ExpandPath("config"), nil, resBody)
-	if err != nil {
-		return "", fmt.Errorf("error reading the VM's config digest: %w", err)
-	}
-
-	if resBody.Data == nil || resBody.Data.Digest == "" {
-		return "", api.ErrNoDataObjectInResponse
-	}
-
-	return resBody.Data.Digest, nil
-}
-
-// configUpdateTasks returns the IDs of the VM's config update tasks the node lists.
-func (c *Client) configUpdateTasks(ctx context.Context) (map[string]struct{}, error) {
-	resBody := &struct {
-		Data []struct {
-			UPID string `json:"upid"`
-		} `json:"data"`
-	}{}
-
-	query := &struct {
-		VMID       int    `url:"vmid"`
-		TypeFilter string `url:"typefilter"`
-		Source     string `url:"source"`
-	}{VMID: c.VMID, TypeFilter: "qmconfig", Source: "all"}
-
-	err := c.DoRequest(ctx, http.MethodGet, c.Client.ExpandPath("tasks"), query, resBody)
-	if err != nil {
-		return nil, fmt.Errorf("error listing the VM's config update tasks: %w", err)
-	}
-
-	ids := make(map[string]struct{}, len(resBody.Data))
-	for _, task := range resBody.Data {
-		ids[task.UPID] = struct{}{}
-	}
-
-	return ids, nil
-}
-
-// configUpdateTaskSince returns the VM's one config update task the node lists that is not in known.
-func (c *Client) configUpdateTaskSince(ctx context.Context, known map[string]struct{}) (*string, error) {
-	listed, err := c.configUpdateTasks(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var started []string
-
-	for upid := range listed {
-		if _, ok := known[upid]; !ok {
-			started = append(started, upid)
-		}
-	}
-
-	if len(started) != 1 {
-		return nil, fmt.Errorf("%d config updates of the VM started since the update was first sent, "+
-			"so which one changed its config is unknown", len(started))
-	}
-
-	return &started[0], nil
 }
 
 // isAgentNotReadyError checks if an HTTP error indicates the agent is not ready yet.
