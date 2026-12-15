@@ -480,8 +480,9 @@ func TestWaitForTask_TimeoutNamesAPollNoNodeAnswered(t *testing.T) {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/"+testUPID+"/status", func(w http.ResponseWriter, r *http.Request) {
-		// The second poll is the last: the deadline arrives with it.
-		if requests.Add(1) > 1 {
+		// The client sends a poll no node answers three times, so the fourth request is the second poll: the deadline
+		// arrives with it.
+		if requests.Add(1) > 3 {
 			expire(context.DeadlineExceeded)
 		}
 

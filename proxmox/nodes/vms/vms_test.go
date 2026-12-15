@@ -7,6 +7,7 @@
 package vms
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/types"
 )
 
 // TestCreateVMRetry checks which failed creates are dispatched again, with the response bodies PVE sends.
@@ -100,6 +102,111 @@ func TestCreateVMRetry(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.wantPosts, posts.Load())
+		})
+	}
+}
+
+// TestVMWritesThatMayHaveRunAreSentAgain checks that a config update, a start and a disk resize that no node answered
+// are sent again: each does the same when it runs twice.
+func TestVMWritesThatMayHaveRunAreSentAgain(t *testing.T) {
+	t.Parallel()
+
+	const upid = "UPID:pve:00001234:00005678:AABBCCDD:qmconfig:100:root@pam:"
+
+	type response struct {
+		code    int
+		message string
+	}
+
+	tests := []struct {
+		name      string
+		route     string
+		responses []response
+		call      func(ctx context.Context, c *Client) error
+	}{
+		{
+			name:      "config update",
+			route:     "POST /api2/json/qemu/100/config",
+			responses: []response{{596, ""}, {http.StatusOK, ""}},
+			call: func(ctx context.Context, c *Client) error {
+				return c.UpdateVM(ctx, &UpdateRequestBody{})
+			},
+		},
+		{
+			name:      "start",
+			route:     "POST /api2/json/qemu/100/status/start",
+			responses: []response{{596, ""}, {http.StatusOK, ""}},
+			call: func(ctx context.Context, c *Client) error {
+				return c.StartVM(ctx, 60).Err()
+			},
+		},
+		{
+			// the first start went through, and PVE refuses the second
+			name:      "start that had run",
+			route:     "POST /api2/json/qemu/100/status/start",
+			responses: []response{{596, ""}, {http.StatusInternalServerError, "VM 100 already running\n"}},
+			call: func(ctx context.Context, c *Client) error {
+				return c.StartVM(ctx, 60).Err()
+			},
+		},
+		{
+			name:      "disk resize",
+			route:     "PUT /api2/json/qemu/100/resize",
+			responses: []response{{596, ""}, {http.StatusOK, ""}},
+			call: func(ctx context.Context, c *Client) error {
+				return c.ResizeVMDisk(ctx, &ResizeDiskRequestBody{Disk: "scsi0", Size: *types.DiskSizeFromGigabytes(20)}).Err()
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var requests atomic.Int32
+
+			mux := http.NewServeMux()
+			mux.HandleFunc(tt.route, func(w http.ResponseWriter, _ *http.Request) {
+				res := tt.responses[min(int(requests.Add(1)), len(tt.responses))-1]
+
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(res.code)
+
+				body := map[string]any{"data": upid}
+				if res.code != http.StatusOK {
+					body = map[string]any{"data": nil, "message": res.message}
+				}
+
+				assert.NoError(t, json.NewEncoder(w).Encode(body))
+			})
+			mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/{what}", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+
+				if r.PathValue("what") == "log" {
+					assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": []any{}}))
+
+					return
+				}
+
+				assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{"status": "stopped", "exitstatus": "OK"},
+				}))
+			})
+
+			server := httptest.NewTLSServer(mux)
+			defer server.Close()
+
+			conn, err := api.NewConnection(server.URL, true, "", nil)
+			require.NoError(t, err)
+
+			creds, err := api.NewCredentials("", "", "", "user@pve!token=test", "", "")
+			require.NoError(t, err)
+
+			apiClient, err := api.NewClient(creds, conn)
+			require.NoError(t, err)
+
+			require.NoError(t, tt.call(t.Context(), &Client{Client: apiClient, VMID: 100}))
+			assert.Equal(t, int32(2), requests.Load())
 		})
 	}
 }

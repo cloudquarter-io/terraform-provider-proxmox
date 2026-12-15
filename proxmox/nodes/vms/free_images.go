@@ -16,13 +16,12 @@ import (
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/storage"
-	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/tasks"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/retry"
 )
 
 // FreeImages removes the disk images that PVE lists as owned by the VM on the given datastores and that free selects,
 // and returns once a listing shows none of them. A removal that times out on the storage's lock, that no node
-// answered (tasks.GotNoAnswer), or whose image is already gone, is tried again until ctx ends; any other failed
+// answered (api.GotNoAnswer), or whose image is already gone, is tried again until ctx ends; any other failed
 // removal, and a failed listing, end it.
 //
 // PVE removes a disk image under its storage's lock. When it times out on that lock while destroying a VM or deleting
@@ -111,5 +110,5 @@ func (c *Client) FreeImages(
 // removalCanBeRetried reports whether a failed removal can go another time: PVE timed out on the storage's lock, no
 // node answered, or the image is already gone, which the next listing shows.
 func removalCanBeRetried(err error) bool {
-	return retry.IsLockTimeout(err) || tasks.GotNoAnswer(err) || errors.Is(err, api.ErrResourceDoesNotExist)
+	return retry.IsLockTimeout(err) || api.GotNoAnswer(err) || errors.Is(err, api.ErrResourceDoesNotExist)
 }

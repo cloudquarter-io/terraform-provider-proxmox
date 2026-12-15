@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -173,24 +172,6 @@ func doTask(
 	return result
 }
 
-// GotNoAnswer reports whether a request got no answer from a PVE node: no HTTP response at all (a failed
-// lookup, a refused or reset connection), or a proxy's answer that it could not reach the node. pveproxy answers
-// 595, 596 or 597 when its own connection to the node's daemon fails, and a proxy in front of PVE 502, 503 or 504.
-func GotNoAnswer(err error) bool {
-	if _, ok := errors.AsType[*url.Error](err); ok {
-		return true
-	}
-
-	if target, ok := errors.AsType[*api.HTTPError](err); ok {
-		switch target.Code {
-		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 595, 596, 597:
-			return true
-		}
-	}
-
-	return false
-}
-
 // WaitForTask waits for a specific task to complete and returns a TaskResult
 // that carries the outcome (error and/or warnings extracted from the task log).
 func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitOption) TaskResult {
@@ -223,7 +204,7 @@ func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitO
 
 			// A poll no PVE node answered says nothing about the task, which keeps running in PVE. Poll
 			// again until the context ends.
-			if GotNoAnswer(err) {
+			if api.GotNoAnswer(err) {
 				return true
 			}
 
@@ -240,7 +221,7 @@ func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitO
 			// A poll the context cut short says nothing about the polls before it.
 			if ctx.Err() == nil {
 				pollErr = nil
-				if GotNoAnswer(err) {
+				if api.GotNoAnswer(err) {
 					pollErr = err
 				}
 			}

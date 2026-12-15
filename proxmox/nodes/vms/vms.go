@@ -401,8 +401,9 @@ func (c *Client) ResizeVMDisk(ctx context.Context, d *ResizeDiskRequestBody) tas
 	op := retry.NewAPICallOperation("VM disk resize",
 		retry.WithAttempts(5),
 		retry.WithRetryIf(func(err error) bool {
+			// The size is absolute, so a resize that may have run can be sent again.
 			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout") ||
-				strings.Contains(err.Error(), "does not exist")
+				strings.Contains(err.Error(), "does not exist") || api.GotNoAnswer(err)
 		}),
 	)
 
@@ -490,7 +491,10 @@ func (c *Client) StartVMAsync(ctx context.Context, timeoutSec int) (*string, err
 	resBody := &StartResponseBody{}
 
 	op := retry.NewAPICallOperation("VM start",
-		retry.WithRetryIf(retry.ErrorContains("got no worker upid")),
+		// A start that may have run can be sent again: PVE answers "already running" once it has.
+		retry.WithRetryIf(func(err error) bool {
+			return retry.IsNoWorkerUPID(err) || api.GotNoAnswer(err)
+		}),
 	)
 
 	var alreadyRunning bool
@@ -557,10 +561,11 @@ type updateAsyncRequestBody struct {
 // UpdateVM updates a virtual machine and waits for the update to finish.
 func (c *Client) UpdateVM(ctx context.Context, d *UpdateRequestBody) error {
 	// PVE drops the synchronous PUT after 30 seconds while the update carries on. A worker that failed to start
-	// ("got no worker upid") is never run by PVE, so the request can be sent again.
+	// ("got no worker upid") is never run by PVE, so the request can be sent again. An update that may have run can be
+	// sent again too: it sets the same values.
 	op := retry.NewTaskOperation("VM config update",
 		retry.WithRetryIf(func(err error) bool {
-			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout")
+			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout") || api.GotNoAnswer(err)
 		}),
 	)
 

@@ -14,9 +14,11 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,4 +140,95 @@ func TestNewConnectionExpiresIdleConnectionsBeforePveproxy(t *testing.T) {
 	require.True(t, ok)
 	require.Positive(t, transport.IdleConnTimeout)
 	require.Less(t, transport.IdleConnTimeout, 5*time.Second)
+}
+
+type answerFunc func(req *http.Request) (*http.Response, error)
+
+func (f answerFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// TestClientDoRequest_SendsAgainOnlyAReadThatGotNoAnswer checks that the client sends a read again when no node
+// answered it, and that it leaves any other request, which may have run, to its operation.
+func TestClientDoRequest_SendsAgainOnlyAReadThatGotNoAnswer(t *testing.T) {
+	t.Parallel()
+
+	brokenPipe := errors.New("write: broken pipe")
+
+	tests := []struct {
+		name         string
+		method       string
+		answers      []int // 0 is a request that got no HTTP response
+		wantErr      bool
+		wantCode     int // the HTTP error's code, when wantErr
+		wantRequests int32
+	}{
+		{name: "read the proxy got no answer for", method: http.MethodGet, answers: []int{596, 200}, wantRequests: 2},
+		{name: "read with no response", method: http.MethodGet, answers: []int{0, 200}, wantRequests: 2},
+		{name: "head behind a proxy", method: http.MethodHead, answers: []int{502, 200}, wantRequests: 2},
+		{
+			name: "read no node ever answers", method: http.MethodGet, answers: []int{596},
+			wantErr: true, wantCode: 596, wantRequests: 3,
+		},
+		{
+			name: "read the node refused", method: http.MethodGet, answers: []int{500},
+			wantErr: true, wantCode: 500, wantRequests: 1,
+		},
+		{
+			name: "write the proxy got no answer for", method: http.MethodPost, answers: []int{596, 200},
+			wantErr: true, wantCode: 596, wantRequests: 1,
+		},
+		{name: "write with no response", method: http.MethodPut, answers: []int{0, 200}, wantErr: true, wantRequests: 1},
+		{
+			name: "delete the proxy got no answer for", method: http.MethodDelete, answers: []int{596, 200},
+			wantErr: true, wantCode: 596, wantRequests: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var requests atomic.Int32
+
+			c := client{
+				conn: &Connection{
+					endpoint: "http://localhost",
+					httpClient: &http.Client{Transport: answerFunc(func(_ *http.Request) (*http.Response, error) {
+						code := tt.answers[min(int(requests.Add(1)), len(tt.answers))-1]
+						if code == 0 {
+							return nil, brokenPipe
+						}
+
+						return &http.Response{
+							Status:     strconv.Itoa(code) + " " + http.StatusText(code),
+							StatusCode: code,
+							Body:       io.NopCloser(strings.NewReader("")),
+						}, nil
+					})},
+				},
+				auth: dummyAuthenticator{},
+			}
+
+			err := c.DoRequest(t.Context(), tt.method, "any", nil, nil)
+
+			assert.Equal(t, tt.wantRequests, requests.Load())
+
+			if !tt.wantErr {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.Error(t, err)
+
+			if tt.wantCode != 0 {
+				httpErr, ok := errors.AsType[*HTTPError](err)
+				require.True(t, ok, "want an HTTP error, got %v", err)
+				assert.Equal(t, tt.wantCode, httpErr.Code)
+			} else {
+				assert.ErrorIs(t, err, brokenPipe)
+			}
+		})
+	}
 }

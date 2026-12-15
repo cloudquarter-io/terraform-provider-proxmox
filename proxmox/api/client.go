@@ -297,24 +297,39 @@ func (c *client) DoRequest(
 		)
 	}
 
+	// A read that got no answer is sent again: reading twice does what reading once does. Any other request may
+	// have run on the node, so only its operation knows whether it can be sent again.
+	canSendAgain := method == http.MethodGet || method == http.MethodHead
+
 	//nolint:bodyclose
 	res, err := retry.NewWithData[*http.Response](
 		retry.Context(ctx),
 		retry.RetryIf(func(err error) bool {
-			if urlErr, ok := errors.AsType[*url.Error](err); ok {
-				return strings.ToUpper(urlErr.Op) == http.MethodGet
-			}
-
-			return false
+			return canSendAgain && GotNoAnswer(err)
 		}),
 		retry.LastErrorOnly(true),
 		retry.Attempts(3),
 	).Do(
 		func() (*http.Response, error) {
-			return c.conn.httpClient.Do(req)
+			res, err := c.conn.httpClient.Do(req)
+			if err != nil {
+				return nil, err //nolint:wrapcheck // wrapped below, after the last attempt
+			}
+
+			if isNoAnswerStatus(res.StatusCode) {
+				defer utils.CloseOrLogError(ctx)(res.Body)
+
+				return nil, validateResponseCode(res)
+			}
+
+			return res, nil
 		},
 	)
 	if err != nil {
+		if _, ok := errors.AsType[*HTTPError](err); ok {
+			return err //nolint:wrapcheck // a proxy's answer, as validateResponseCode returns it
+		}
+
 		return fmt.Errorf("failed to perform HTTP %s request (path: %s) - Reason: %w",
 			method,
 			modifiedPath,
