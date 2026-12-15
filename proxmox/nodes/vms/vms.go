@@ -37,12 +37,18 @@ func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody, 
 		retry.WithAttempts(uint(retries)),
 		retry.WithBaseDelay(10 * time.Second),
 		retry.WithRetryIf(retry.IsTransientAPIError),
-		retry.WithAlreadyDoneCheck(retry.ErrorContains("already exists")),
+		retry.WithAlreadyDoneCheck(CloneTargetExists),
 	}, opts...)...)
 
 	return c.Tasks().DoTask(ctx, op,
 		func() (*string, error) { return c.CloneVMAsync(ctx, d) },
 	)
+}
+
+// CloneTargetExists reports whether PVE refused a clone because a VM already holds its target VMID. CloneVM takes the
+// clone as made when an earlier dispatch of it failed, as that dispatch may have gone through.
+func CloneTargetExists(err error) bool {
+	return retry.ErrorContains("already exists")(err)
 }
 
 // CloneVMAsync clones a virtual machine asynchronously.

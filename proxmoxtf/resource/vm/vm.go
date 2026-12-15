@@ -34,6 +34,7 @@ import (
 	haresources "github.com/bpg/terraform-provider-proxmox/proxmox/cluster/ha/resources"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/vms"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/pools"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/retry"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/types"
 	"github.com/bpg/terraform-provider-proxmox/proxmoxtf"
 	sdkresource "github.com/bpg/terraform-provider-proxmox/proxmoxtf/resource"
@@ -2345,7 +2346,8 @@ func vmFinalizePowerState(
 	return nil
 }
 
-func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
+//nolint:nonamedreturns // the deferred removal of a VM the create left half made has to see every exit path's result.
+func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDiags diag.Diagnostics) {
 	cloneTimeoutSec := d.Get(mkTimeoutClone).(int)
 
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cloneTimeoutSec)*time.Second)
@@ -2416,6 +2418,10 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 		return diags
 	}
 
+	var cloneFoundMade bool
+
+	cloneOpts := []retry.Option{beforeRetry(freeOrphans), vmCloneFoundMade(&cloneFoundMade)}
+
 	var cloneDiags diag.Diagnostics
 
 	if cloneNodeName != "" && cloneNodeName != nodeName {
@@ -2447,7 +2453,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 			//  on a different node is currently not supported by proxmox.
 			cloneBody.TargetNodeName = &nodeName
 
-			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, beforeRetry(freeOrphans))
+			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, cloneOpts...)
 
 			cloneDiags = sdkresource.TaskResultDiags(cloneResult, "VM clone")
 			if cloneDiags.HasError() {
@@ -2460,7 +2466,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 			//  https://forum.proxmox.com/threads/500-cant-clone-to-non-shared-storage-local.49078/#post-229727
 
 			// Temporarily clone to local node
-			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, beforeRetry(freeOrphans))
+			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, cloneOpts...)
 
 			cloneDiags = sdkresource.TaskResultDiags(cloneResult, "VM clone")
 			if cloneDiags.HasError() {
@@ -2493,7 +2499,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 			}
 		}
 	} else {
-		cloneResult := client.Node(nodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, beforeRetry(freeOrphans))
+		cloneResult := client.Node(nodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, cloneOpts...)
 
 		cloneDiags = sdkresource.TaskResultDiags(cloneResult, "VM clone")
 		if cloneDiags.HasError() {
@@ -2502,6 +2508,13 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) diag.Diag
 	}
 
 	d.SetId(strconv.Itoa(vmID))
+
+	// A step below that fails leaves the VM half made: see vmRemoveFailedClone.
+	defer func() {
+		if createDiags.HasError() && d.Id() != "" {
+			createDiags = vmRemoveFailedClone(ctx, client, d, nodeName, vmID, cloneFoundMade, createDiags)
+		}
+	}()
 
 	vmAPI := client.Node(nodeName).VM(vmID)
 

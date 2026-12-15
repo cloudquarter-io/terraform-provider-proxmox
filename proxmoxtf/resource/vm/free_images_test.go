@@ -56,7 +56,7 @@ type fakePVE struct {
 	replicated  bool
 	refuseFree  bool
 	volumes     map[string]freeTestVolume
-	removed     []string // volume IDs, and "destroy", "clone" or "create" for a VM destroyed or made, in order
+	removed     []string // volume IDs, and "destroy", "clone" or "create" for each VM destroy, clone or create, in order
 	isoListings int
 	// heldFrom, when above 0, is the check of the VMID from which PVE finds it held while no VM 100 is configured on
 	// pve, as it does for a VM elsewhere in the cluster that the token cannot see.
@@ -70,6 +70,17 @@ type fakePVE struct {
 	nfsShared bool
 	made      int
 	tasks     map[string]string // UPID -> exit status
+	// cloneConfig, when set, is the config that a clone past leakFirst gives VM 100, with the nfs volumes it names, in a
+	// task that ends OK. A clone while VM 100 exists is refused, as PVE refuses it.
+	cloneConfig map[string]any
+	// cloneLost loses the answer to the clone that makes VM 100.
+	cloneLost bool
+	// running is whether VM 100 runs; a stop, recorded as "stop", ends it.
+	running bool
+	// updateFails is PVE's answer to every config update of VM 100, which fails.
+	updateFails string
+	// destroyFails, when set, is the exit status of VM 100's destroy, which then leaves the VM.
+	destroyFails string
 }
 
 func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
@@ -91,7 +102,10 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 			return
 		}
 
-		writeData(w, f.config)
+		config := maps.Clone(f.config)
+		config["digest"] = fmt.Sprintf("%x", len(f.removed))
+
+		writeData(w, config)
 	})
 
 	mux.HandleFunc("GET /api2/json/nodes/pve/qemu/100/status/current", func(w http.ResponseWriter, _ *http.Request) {
@@ -103,7 +117,32 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 			return
 		}
 
-		writeData(w, map[string]any{"status": "stopped", "vmid": 100})
+		status := "stopped"
+		if f.running {
+			status = "running"
+		}
+
+		writeData(w, map[string]any{"status": status, "vmid": 100})
+	})
+
+	mux.HandleFunc("POST /api2/json/nodes/pve/qemu/100/status/stop", func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		f.running = false
+		f.removed = append(f.removed, "stop")
+
+		writeData(w, "UPID:pve:00001235:00005678:6B200000:qmstop:100:root@pam:")
+	})
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks", func(w http.ResponseWriter, _ *http.Request) {
+		writeData(w, []map[string]any{})
+	})
+
+	mux.HandleFunc("POST /api2/json/nodes/pve/qemu/100/config", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": nil, "message": f.updateFails}))
 	})
 
 	mux.HandleFunc("GET /api2/json/cluster/resources", func(w http.ResponseWriter, _ *http.Request) {
@@ -215,6 +254,35 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 			f.removed = append(f.removed, made)
 			f.made++
 
+			if made == "clone" && f.config != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+					"data": nil, "message": "unable to create VM 100: config file already exists\n",
+				}))
+
+				return
+			}
+
+			if made == "clone" && f.cloneConfig != nil && f.made > f.leakFirst {
+				f.config = maps.Clone(f.cloneConfig)
+
+				for _, value := range f.cloneConfig {
+					if volume, _, _ := strings.Cut(fmt.Sprint(value), ","); strings.HasPrefix(volume, "nfs:") {
+						f.volumes[volume] = freeTestVolume{vmID: 100, ctime: freeTestNow}
+					}
+				}
+
+				if f.cloneLost {
+					w.WriteHeader(596)
+					return
+				}
+
+				writeData(w, fmt.Sprintf("UPID:pve:%08X:00000000:6B200000:qmclone:100:root@pam:", f.made))
+
+				return
+			}
+
 			if f.made > f.leakFirst {
 				http.Error(w, "refused by the test", http.StatusBadRequest)
 				return
@@ -254,9 +322,19 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	// The destroy's path ends in a slash: its parameters are a query on "<vm>/".
 	mux.HandleFunc("DELETE /api2/json/nodes/pve/qemu/100/{$}", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
-		f.config = nil
+		defer f.mu.Unlock()
+
 		f.removed = append(f.removed, "destroy")
-		f.mu.Unlock()
+
+		if f.destroyFails != "" {
+			if f.tasks == nil {
+				f.tasks = map[string]string{}
+			}
+
+			f.tasks[destroyUPID] = f.destroyFails
+		} else {
+			f.config = nil
+		}
 
 		writeData(w, destroyUPID)
 	})

@@ -1,0 +1,162 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+package resource
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/bpg/terraform-provider-proxmox/proxmox/cluster"
+	"github.com/bpg/terraform-provider-proxmox/proxmoxtf"
+)
+
+// diagsText returns the summaries and details of the diagnostics, one per line.
+func diagsText(diags diag.Diagnostics) string {
+	lines := make([]string, 0, len(diags))
+
+	for _, d := range diags {
+		lines = append(lines, d.Summary+": "+d.Detail)
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+// TestVMCreateClone_RemovesTheVMWhenALaterStepFails verifies that a clone whose config update fails is removed, with
+// its disk images, and leaves no resource ID, so that the next create clones afresh; and that the VM and the ID are
+// kept, with an error that says so, when the VM may not be the clone's own, when an HA resource references it, and when
+// its destroy fails.
+func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
+	t.Parallel()
+
+	const updateFails = "cfs-lock 'storage-nfs' error: got lock request timeout"
+
+	tests := []struct {
+		name         string
+		cloneLost    bool
+		running      bool
+		haManaged    bool
+		destroyFails string
+		wantRemoved  []string // after the clone; images may be removed in any order, but before the destroy
+		wantKept     string   // the reason the VM is kept, "" when it is removed
+	}{
+		{
+			name:        "the config update fails",
+			wantRemoved: []string{freeTestCloudInit, freeTestDisk, "destroy"},
+		},
+		{
+			name:        "the VM runs",
+			running:     true,
+			wantRemoved: []string{"stop", freeTestCloudInit, freeTestDisk, "destroy"},
+		},
+		{
+			name:      "a retry found the clone made",
+			cloneLost: true,
+			// the retry of the clone, which PVE refuses as VM 100 exists
+			wantRemoved: []string{"clone"},
+			wantKept:    "may not be this create's",
+		},
+		{
+			name:      "an HA resource references the VM",
+			haManaged: true,
+			wantKept:  "an HA resource references VM 100",
+		},
+		{
+			name:         "the destroy fails",
+			destroyFails: "unable to remove VM 100 - refused by the test",
+			wantRemoved:  []string{freeTestCloudInit, freeTestDisk, "destroy"},
+			wantKept:     "refused by the test",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			pve := &fakePVE{
+				source: map[string]any{
+					"scsi0": "nfs:9000/base-9000-disk-0.qcow2",
+					"ide2":  "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom",
+				},
+				cloneConfig: map[string]any{
+					"scsi0": freeTestDisk + ",size=10G",
+					"ide2":  freeTestCloudInit + ",media=cdrom",
+				},
+				cloneLost:    tt.cloneLost,
+				running:      tt.running,
+				haManaged:    tt.haManaged,
+				destroyFails: tt.destroyFails,
+				updateFails:  updateFails,
+				volumes:      map[string]freeTestVolume{},
+			}
+			_, apiClient := pve.serve(t)
+
+			config, err := proxmoxtf.NewProviderConfiguration(apiClient, noSSH{}, "", cluster.IDGeneratorConfig{})
+			require.NoError(t, err)
+
+			d := schema.TestResourceDataRaw(t, VM().Schema, map[string]any{
+				mkNodeName: "pve",
+				mkVMID:     100,
+				mkClone:    []any{map[string]any{mkCloneVMID: 9000, mkCloneRetries: 2}},
+			})
+
+			diags := vmCreate(t.Context(), d, config)
+			require.True(t, diags.HasError(), "the config update fails")
+
+			text := diagsText(diags)
+			assert.Contains(t, text, updateFails, "the create's own failure is returned")
+
+			removals := pve.removals()
+			require.NotEmpty(t, removals)
+			require.Equal(t, "clone", removals[0], "%v", removals)
+
+			// The images go in the order of their listing: their run is sorted.
+			removed := slices.Clone(removals[1:])
+			if first := slices.IndexFunc(removed, isImage); first >= 0 {
+				end := first
+				for end < len(removed) && isImage(removed[end]) {
+					end++
+				}
+
+				slices.Sort(removed[first:end])
+			}
+
+			if len(removed) == 0 {
+				removed = nil
+			}
+
+			assert.Equal(t, tt.wantRemoved, removed)
+
+			pve.mu.Lock()
+			vmExists := pve.config != nil
+			pve.mu.Unlock()
+
+			if tt.wantKept == "" {
+				assert.Empty(t, d.Id(), "the VM is removed, so the resource has no ID")
+				assert.False(t, vmExists, "VM 100 is destroyed")
+				assert.Empty(t, pve.left(), "no image of VM 100 is left")
+				assert.NotContains(t, text, "is kept")
+
+				return
+			}
+
+			assert.Equal(t, "100", d.Id(), "the kept VM keeps the resource's ID")
+			assert.True(t, vmExists, "VM 100 is kept")
+			assert.Contains(t, text, "VM 100, which this create cloned, is kept after the create failed")
+			assert.Contains(t, text, tt.wantKept)
+		})
+	}
+}
+
+func isImage(removal string) bool {
+	return strings.HasPrefix(removal, "nfs:")
+}
