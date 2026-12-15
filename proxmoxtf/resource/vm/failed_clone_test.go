@@ -151,7 +151,7 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 
 			assert.Equal(t, "100", d.Id(), "the kept VM keeps the resource's ID")
 			assert.True(t, vmExists, "VM 100 is kept")
-			assert.Contains(t, text, "VM 100, which this create cloned, is kept after the create failed")
+			assert.Contains(t, text, "VM 100 is kept after the create failed")
 			assert.Contains(t, text, tt.wantKept)
 		})
 	}

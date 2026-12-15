@@ -52,8 +52,8 @@ func vmRemoveFailedClone(
 	if removalDiags.HasError() {
 		return append(append(createDiags, diag.Diagnostic{
 			Severity: diag.Error,
-			Summary:  fmt.Sprintf("VM %d, which this create cloned, is kept after the create failed", vmID),
-			Detail:   "The VM could not be removed, as the diagnostics that follow say.",
+			Summary:  fmt.Sprintf("VM %d is kept after the create failed", vmID),
+			Detail:   "It was not removed; the diagnostics that follow say why.",
 		}), removalDiags...)
 	}
 

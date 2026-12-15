@@ -47,8 +47,8 @@ type freeTestVolume struct {
 }
 
 // fakePVE serves node pve with VM 100, datastore nfs (seen from any node), the cluster's HA and replication state and
-// VMID check, a destroy of VM 100, and a clone of VM 9000 (from any node) and a create, which fail. Each removal,
-// destroy, clone and create is recorded in order.
+// VMID check, a stop, config update and destroy of VM 100, and a clone of VM 9000 (from any node) and a create, which
+// fail unless cloneConfig makes the clone. Each removal, stop, destroy, clone and create is recorded in order.
 type fakePVE struct {
 	mu          sync.Mutex
 	config      map[string]any // nil: no VM 100
@@ -56,7 +56,7 @@ type fakePVE struct {
 	replicated  bool
 	refuseFree  bool
 	volumes     map[string]freeTestVolume
-	removed     []string // volume IDs, and "destroy", "clone" or "create" for each VM destroy, clone or create, in order
+	removed     []string // volume IDs, and "stop", "destroy", "clone" or "create" for each such request, in order
 	isoListings int
 	// heldFrom, when above 0, is the check of the VMID from which PVE finds it held while no VM 100 is configured on
 	// pve, as it does for a VM elsewhere in the cluster that the token cannot see.
@@ -242,7 +242,8 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, f.source)
 	})
 
-	// A clone or create is recorded and, past leakFirst, refused, which ends the VM's creation there.
+	// A clone or create is recorded and, past leakFirst, refused, which ends the VM's creation there, unless cloneConfig
+	// makes the clone.
 	for pattern, made := range map[string]string{
 		"POST /api2/json/nodes/{node}/qemu/9000/clone": "clone",
 		"POST /api2/json/nodes/pve/qemu":               "create",
