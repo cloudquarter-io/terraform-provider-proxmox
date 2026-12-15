@@ -585,31 +585,33 @@ const updateBackgroundDelay = 5
 type updateAsyncRequestBody struct {
 	*UpdateRequestBody
 
-	BackgroundDelay int `url:"background_delay"`
+	BackgroundDelay int    `url:"background_delay"`
+	Digest          string `url:"digest,omitempty"`
 }
 
-// UpdateVM updates a virtual machine and waits for the update to finish.
+// UpdateVM updates a virtual machine and waits for the update to finish. PVE runs the update at most once, however
+// often it is sent; see configUpdate.
 func (c *Client) UpdateVM(ctx context.Context, d *UpdateRequestBody) error {
-	// PVE drops the synchronous PUT after 30 seconds while the update carries on. A worker that failed to start
-	// ("got no worker upid") is never run by PVE, so the request can be sent again.
-	op := retry.NewTaskOperation("VM config update",
-		retry.WithRetryIf(func(err error) bool {
-			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout")
-		}),
-	)
+	u, err := c.newConfigUpdate(ctx, d)
+	if err != nil {
+		return err
+	}
 
-	return c.Tasks().DoTask(ctx, op,
-		func() (*string, error) { return c.UpdateVMAsync(ctx, d) },
-	).Err()
+	return u.run(ctx)
 }
 
 // UpdateVMAsync updates a virtual machine asynchronously. It returns no task ID when the update has already finished.
 func (c *Client) UpdateVMAsync(ctx context.Context, d *UpdateRequestBody) (*string, error) {
+	return c.updateVM(ctx, d, "")
+}
+
+// updateVM sends one copy of an update, which PVE refuses when the VM's config digest is not digest, if given.
+func (c *Client) updateVM(ctx context.Context, d *UpdateRequestBody, digest string) (*string, error) {
 	resBody := &UpdateAsyncResponseBody{}
 
 	// Without the delay a quick update's worker exits during a later request and can break that request's own
 	// worker start ("got no worker upid").
-	reqBody := &updateAsyncRequestBody{UpdateRequestBody: d, BackgroundDelay: updateBackgroundDelay}
+	reqBody := &updateAsyncRequestBody{UpdateRequestBody: d, BackgroundDelay: updateBackgroundDelay, Digest: digest}
 
 	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("config"), reqBody, resBody)
 	if err != nil {

@@ -1,0 +1,498 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+package vms
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/google/go-querystring/query"
+
+	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/tasks"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/retry"
+)
+
+// configUpdate sends a config update so that PVE runs it at most once, however often it is sent.
+//
+// A config update can allocate a volume for each `<storage>:<size>`, import-from, EFI or TPM key it carries, so it must
+// never run twice, yet it may have to be sent again: no node answered it, or its task did not start or did not get the
+// config lock in time. Every copy carries the config digest read before the first. qemu-server's update_vm_api refuses
+// a copy whose digest is not the config's, in the request and again in the task under the config lock, and the first
+// change a copy makes moves the digest: at most one copy changes the config, and none does once anything else has.
+//
+// While every copy's outcome is known, the update ends as its copies' answers and tasks tell. Once a copy's outcome is
+// unseen, PVE may still run that copy, so no failure is final: the update ends when a listed task shows a copy ran it
+// OK, and else at the context's deadline, saying that its outcome is unknown. The task of a copy PVE ran past the
+// digest check logs the update's parameter line, which tells the update's tasks among the VM's config update tasks
+// that the node did not list before the first copy.
+type configUpdate struct {
+	c    *Client
+	body *UpdateRequestBody
+
+	digest string
+	line   string
+
+	// seen holds the tasks the update has no need to look at: those listed before the first copy, the copies' own once
+	// they ended, and those looked at once they ended.
+	seen map[string]struct{}
+
+	// lost is set once PVE may have run a copy without the update seeing its outcome.
+	lost bool
+	// ranErr is the error of the first copy that ran and failed on a lock timeout, maybe after changing the config.
+	ranErr error
+	// lookedErr is the error of the first task looked at that ran the update and failed.
+	lookedErr error
+	// again is set while the last copy's outcome asks to send the update again.
+	again bool
+}
+
+// copyOutcome is what PVE did with one copy of an update.
+type copyOutcome int
+
+const (
+	// copyApplied means PVE ran the copy and it ended OK.
+	copyApplied copyOutcome = iota
+	// copyRefused means PVE refused the copy because the config changed since its digest was read.
+	copyRefused
+	// copyNotRun means PVE never ran the copy: its task did not start, or did not get the config lock in time.
+	copyNotRun
+	// copyLost means PVE may have run the copy without the update seeing its outcome.
+	copyLost
+	// copyRanLockTimeout means PVE ran the copy and it failed on a lock timeout, maybe after changing the config.
+	copyRanLockTimeout
+	// copyFailed means the copy failed in a way that sending it again does not change.
+	copyFailed
+)
+
+// sendAgainError marks the answer of a copy after which the update is sent again.
+type sendAgainError struct {
+	error
+}
+
+func (e sendAgainError) Unwrap() error {
+	return e.error
+}
+
+// The VM's config update tasks, as update_vm_api forks them.
+const configUpdateTaskType = "qmconfig"
+
+// What update_vm_api answers when the config's digest is not the one the request carries.
+const checksumMismatch = "checksum mismatch (file change by other user?)"
+
+// newConfigUpdate reads what the update needs before its first copy is sent: the config update tasks the node lists
+// already, and the config's digest.
+func (c *Client) newConfigUpdate(ctx context.Context, d *UpdateRequestBody) (*configUpdate, error) {
+	line, err := updateLogLine(c.VMID, d)
+	if err != nil {
+		return nil, err
+	}
+
+	seen, err := c.configUpdateTasks(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	digest, err := c.configDigest(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return &configUpdate{c: c, body: d, digest: digest, line: line, seen: seen}, nil
+}
+
+// run sends the update within the budget of an API call's retries, and waits for its outcome once a copy's is unseen.
+func (u *configUpdate) run(ctx context.Context) error {
+	err := retry.NewAPICallOperation("VM config update", retry.WithRetryIf(func(err error) bool {
+		_, ok := errors.AsType[sendAgainError](err)
+		return ok
+	})).Do(ctx, func() error { return u.attempt(ctx) })
+	if err == nil || !u.lost {
+		return err
+	}
+
+	return u.await(ctx, err)
+}
+
+// attempt sends one copy, after looking for the task of a copy whose outcome is unseen.
+func (u *configUpdate) attempt(ctx context.Context) error {
+	if u.lost && u.look(ctx) {
+		return nil
+	}
+
+	return u.sendCopy(ctx)
+}
+
+// sendCopy sends one copy and keeps what its outcome shows. It returns nil when the copy ran the update, a
+// sendAgainError when the outcome asks to send the update again, and else the error that ends the sending.
+func (u *configUpdate) sendCopy(ctx context.Context) error {
+	outcome, err := u.send(ctx)
+
+	u.again = false
+
+	switch outcome {
+	case copyApplied:
+		return nil
+	case copyLost:
+		u.lost = true
+	case copyNotRun:
+	case copyRanLockTimeout:
+		if u.ranErr == nil {
+			u.ranErr = err
+		}
+	case copyRefused:
+		switch {
+		case u.lost:
+			// a copy whose outcome is unseen may have changed the config
+			return err
+		case u.ranErr != nil:
+			// a copy that ran may have changed the config, and no copy can run any more
+			return u.ranErr
+		}
+
+		// Only another writer changed the config: every copy so far was refused or never ran, and none can run now.
+		digest, digestErr := u.c.configDigest(ctx)
+		if digestErr != nil {
+			return errors.Join(err, digestErr)
+		}
+
+		u.digest = digest
+	default:
+		return err
+	}
+
+	u.again = true
+
+	return sendAgainError{err}
+}
+
+// send sends one copy and, when PVE answers with its task, waits for the task.
+func (u *configUpdate) send(ctx context.Context) (copyOutcome, error) {
+	taskID, err := u.c.updateVM(ctx, u.body, u.digest)
+	if err != nil {
+		return u.c.answerOutcome(err), err
+	}
+
+	// PVE ran the update OK within the background delay.
+	if taskID == nil {
+		return copyApplied, nil
+	}
+
+	outcome, err := u.c.taskOutcome(ctx, *taskID)
+	if outcome != copyLost {
+		u.seen[*taskID] = struct{}{}
+	}
+
+	return outcome, err
+}
+
+// await looks at the listed tasks every poll interval until one shows a copy ran the update OK, and fails when the
+// context ends first. While the last copy's outcome asks for it, it sends the update again, at intervals that double.
+// Without a deadline on the context, it looks once.
+func (u *configUpdate) await(ctx context.Context, cause error) error {
+	if _, ok := ctx.Deadline(); !ok {
+		if u.look(ctx) {
+			return nil
+		}
+
+		return u.unknown(cause, nil)
+	}
+
+	var (
+		errNotYet = errors.New("no listed task shows a copy ran the update OK yet")
+		last      error
+	)
+
+	// a copy goes out at the second look, and each next one after twice as many looks as the one before
+	ticks, every := 0, 2
+
+	err := retry.NewPollOperation("VM config update outcome",
+		retry.WithRetryIf(func(err error) bool { return errors.Is(err, errNotYet) }),
+	).DoPoll(ctx, func() error {
+		if u.look(ctx) {
+			return nil
+		}
+
+		if !u.again {
+			return errNotYet
+		}
+
+		if ticks++; ticks < every {
+			return errNotYet
+		}
+
+		ticks, every = 0, 2*every
+
+		last = u.sendCopy(ctx)
+		if last == nil {
+			return nil
+		}
+
+		return errNotYet
+	})
+	if err == nil {
+		return nil
+	}
+
+	return u.unknown(cause, last)
+}
+
+// unknown returns the error of an update whose outcome is unknown, with what its copies and tasks showed.
+func (u *configUpdate) unknown(cause, last error) error {
+	known := []error{cause}
+
+	for _, err := range []error{last, u.lookedErr} {
+		if err != nil && !slices.ContainsFunc(known, func(k error) bool { return errors.Is(k, err) }) {
+			known = append(known, err)
+		}
+	}
+
+	return fmt.Errorf("the outcome of the config update of VM %d is unknown: no listed task shows that PVE ran a copy "+
+		"of it OK, and a copy whose outcome the client did not see may still run: %w", u.c.VMID, errors.Join(known...))
+}
+
+// look looks once at the VM's config update tasks the update has not seen, without waiting for those still running,
+// and reports whether one that ended ran the update OK.
+func (u *configUpdate) look(ctx context.Context) bool {
+	listed, err := u.c.configUpdateTasks(ctx)
+	if err != nil {
+		return false
+	}
+
+	for _, upid := range slices.Sorted(maps.Keys(listed)) {
+		if _, ok := u.seen[upid]; ok {
+			continue
+		}
+
+		status, err := u.c.Tasks().GetTaskStatus(ctx, upid)
+		if err != nil || status.Status != "stopped" {
+			// look at it again next time
+			continue
+		}
+
+		ran, err := u.c.taskLogHasLine(ctx, upid, u.line)
+		if err != nil {
+			continue
+		}
+
+		u.seen[upid] = struct{}{}
+
+		switch {
+		case !ran:
+		case endedOK(status.ExitCode):
+			return true
+		case u.lookedErr == nil:
+			u.lookedErr = fmt.Errorf("task %s failed: %s", upid, status.ExitCode)
+		}
+	}
+
+	return false
+}
+
+// endedOK reports whether a task's exit status is OK, with warnings or not, as WaitForTask reads it.
+func endedOK(exitStatus string) bool {
+	return exitStatus == "OK" ||
+		(strings.HasPrefix(exitStatus, "WARNINGS: ") && !strings.Contains(exitStatus, "ERROR"))
+}
+
+// answerOutcome tells what PVE did with a copy from the error it answered.
+func (c *Client) answerOutcome(err error) copyOutcome {
+	httpErr, ok := errors.AsType[*api.HTTPError](err)
+
+	if opErr, isOpErr := errors.AsType[*net.OpError](err); !ok && isOpErr && opErr.Op == "dial" {
+		// the client never reached the node
+		return copyNotRun
+	}
+
+	// An error with no status from PVE, such as a body that does not decode, or with a status that PVE does not answer,
+	// such as a proxy's in front of it, leaves what PVE did unknown.
+	if !ok || httpErr.Code > http.StatusNotImplemented {
+		return copyLost
+	}
+
+	// With background_delay, a task that ended with an error within the delay answers its status, not its ID.
+	if status, ok := strings.CutPrefix(httpErr.Message, fmt.Sprintf("failed to update VM %d: ", c.VMID)); ok {
+		return c.statusOutcome(status)
+	}
+
+	switch {
+	case strings.HasPrefix(httpErr.Message, checksumMismatch):
+		return copyRefused
+	case strings.HasPrefix(httpErr.Message, "starting worker failed: "),
+		strings.Contains(httpErr.Message, " - start worker failed"):
+		// fork_worker killed the task before it ran
+		return copyNotRun
+	case strings.Contains(httpErr.Message, "/var/log/pve/tasks/"):
+		// fork_worker started the task and then failed to register it in the task list, by a lock timeout or else: the
+		// task is listed when it ends, unless its registration then fails too
+		return copyLost
+	}
+
+	return copyFailed
+}
+
+// statusOutcome tells what PVE did with a copy from the exit status of its task that failed.
+func (c *Client) statusOutcome(status string) copyOutcome {
+	switch {
+	case strings.HasPrefix(status, "unable to get last line from task log - "), status == "unexpected status":
+		// PVE could not read how the task ended
+		return copyLost
+	case strings.HasPrefix(status, checksumMismatch):
+		return copyRefused
+	case status == fmt.Sprintf("can't lock file '/var/lock/qemu-server/lock-%d.conf' - got timeout", c.VMID):
+		return copyNotRun
+	case retry.IsLockTimeout(errors.New(status)):
+		return copyRanLockTimeout
+	}
+
+	return copyFailed
+}
+
+// taskOutcome waits for a copy's task to end and tells what PVE did with the copy. It returns copyLost with the wait's
+// error when the wait ends before the task does.
+func (c *Client) taskOutcome(ctx context.Context, upid string) (copyOutcome, error) {
+	err := c.Tasks().WaitForTask(ctx, upid).Err()
+	if err == nil {
+		return copyApplied, nil
+	}
+
+	status, statusErr := c.Tasks().GetTaskStatus(ctx, upid)
+	if statusErr != nil || status.Status != "stopped" {
+		return copyLost, err
+	}
+
+	// the wait failed on a status poll, not on the task
+	if endedOK(status.ExitCode) {
+		return copyApplied, nil
+	}
+
+	return c.statusOutcome(status.ExitCode), err
+}
+
+// configDigest returns the digest of the VM's config.
+func (c *Client) configDigest(ctx context.Context) (string, error) {
+	resBody := &struct {
+		Data *struct {
+			Digest string `json:"digest"`
+		} `json:"data"`
+	}{}
+
+	err := c.DoRequest(ctx, http.MethodGet, c.ExpandPath("config"), nil, resBody)
+	if err != nil {
+		return "", fmt.Errorf("error reading the VM's config digest: %w", err)
+	}
+
+	if resBody.Data == nil || resBody.Data.Digest == "" {
+		return "", fmt.Errorf("error reading the VM's config digest: %w", api.ErrNoDataObjectInResponse)
+	}
+
+	return resBody.Data.Digest, nil
+}
+
+// configUpdateTasks returns the IDs of the VM's config update tasks its node lists, running or ended.
+func (c *Client) configUpdateTasks(ctx context.Context) (map[string]struct{}, error) {
+	resBody := &struct {
+		Data []struct {
+			UPID string `json:"upid"`
+		} `json:"data"`
+	}{}
+
+	reqBody := &struct {
+		VMID       int    `url:"vmid"`
+		TypeFilter string `url:"typefilter"`
+		Source     string `url:"source"`
+	}{VMID: c.VMID, TypeFilter: configUpdateTaskType, Source: "all"}
+
+	err := c.DoRequest(ctx, http.MethodGet, c.Client.ExpandPath("tasks"), reqBody, resBody)
+	if err != nil {
+		return nil, fmt.Errorf("error listing the VM's config update tasks: %w", err)
+	}
+
+	ids := make(map[string]struct{}, len(resBody.Data))
+	for _, task := range resBody.Data {
+		ids[task.UPID] = struct{}{}
+	}
+
+	return ids, nil
+}
+
+// taskLogHasLine reports whether a task's whole log has line as one of its lines.
+func (c *Client) taskLogHasLine(ctx context.Context, upid, line string) (bool, error) {
+	path, err := c.Tasks().BuildPath(upid, "log")
+	if err != nil {
+		return false, fmt.Errorf("error building path for task log: %w", err)
+	}
+
+	resBody := &tasks.GetTaskLogResponseBody{}
+
+	// A limit of 0 returns every line.
+	reqBody := &struct {
+		Limit int `url:"limit"`
+	}{}
+
+	err = c.DoRequest(ctx, http.MethodGet, path, reqBody, resBody)
+	if err != nil {
+		return false, fmt.Errorf("error retrieving task log: %w", err)
+	}
+
+	lines := make([]string, 0, len(resBody.Data))
+	for _, l := range resBody.Data {
+		lines = append(lines, l.LineText)
+	}
+
+	return strings.Contains("\n"+strings.Join(lines, "\n")+"\n", "\n"+asTaskLogShowsIt(line)+"\n"), nil
+}
+
+// asTaskLogShowsIt returns a line the way the task log API shows it. A task prints to its log file with no encoding: a
+// line as Latin-1 bytes, or as UTF-8 bytes when it has a character above U+00FF. The API reads the file as bytes and
+// returns each byte as a character.
+func asTaskLogShowsIt(line string) string {
+	if !strings.ContainsFunc(line, func(r rune) bool { return r > 0xFF }) {
+		return line
+	}
+
+	b := []byte(line)
+	runes := make([]rune, len(b))
+
+	for i, c := range b {
+		runes[i] = rune(c)
+	}
+
+	return string(runes)
+}
+
+// updateLogLine returns the line update_vm_api logs when it runs an update past the digest check under the config
+// lock: the request's parameters, sorted, without those it takes out first and with the cloud-init password hidden.
+func updateLogLine(vmid int, d *UpdateRequestBody) (string, error) {
+	values, err := query.Values(d)
+	if err != nil {
+		return "", fmt.Errorf("error encoding the VM config update: %w", err)
+	}
+
+	for _, key := range []string{"node", "vmid", "digest", "background_delay", "skip_cloud_init", "import-working-storage"} {
+		values.Del(key)
+	}
+
+	params := make([]string, 0, 2*len(values))
+
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		value := values.Get(key)
+		if key == "cipassword" {
+			value = "<hidden>"
+		}
+
+		params = append(params, "-"+key, value)
+	}
+
+	return fmt.Sprintf("update VM %d: %s", vmid, strings.Join(params, " ")), nil
+}

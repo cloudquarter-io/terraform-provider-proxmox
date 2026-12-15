@@ -124,7 +124,7 @@ type sent struct {
 	answer int    // what the client is answered, 0 for OK with the task's ID
 }
 
-// fakeVMWrites is a PVE node that runs a VM's config updates, starts and resizes in tasks. As in PVE, a start's
+// fakeVMWrites is a PVE node that runs a VM's starts and resizes in tasks. As in PVE, a start's
 // task finds the VM running.
 type fakeVMWrites struct {
 	t *testing.T
@@ -181,7 +181,6 @@ func (f *fakeVMWrites) client(t *testing.T) *Client {
 	mux := http.NewServeMux()
 
 	for route, kind := range map[string]string{
-		"POST /api2/json/nodes/pve/qemu/100/config":       "qmconfig",
 		"POST /api2/json/nodes/pve/qemu/100/status/start": "qmstart",
 		"PUT /api2/json/nodes/pve/qemu/100/resize":        "resize",
 	} {
@@ -224,12 +223,11 @@ func (f *fakeVMWrites) client(t *testing.T) *Client {
 }
 
 // TestVMWriteWhoseAnswerWasLost checks which writes the client sends again when no node answered them: a start and a
-// disk resize, which do no harm when they run twice, and not a config update, which can allocate a disk twice.
+// disk resize, which do no harm when they run twice. TestConfigUpdateSentAgain covers a config update.
 func TestVMWriteWhoseAnswerWasLost(t *testing.T) {
 	t.Parallel()
 
 	const (
-		config = "POST /api2/json/nodes/pve/qemu/100/config"
 		start  = "POST /api2/json/nodes/pve/qemu/100/status/start"
 		resize = "PUT /api2/json/nodes/pve/qemu/100/resize"
 	)
@@ -245,16 +243,6 @@ func TestVMWriteWhoseAnswerWasLost(t *testing.T) {
 		wantErr      string
 		wantRequests int
 	}{
-		{
-			name:   "config update",
-			route:  config,
-			writes: []sent{{runs: true, exit: "OK", answer: 596}, {runs: true, exit: "OK"}},
-			call: func(ctx context.Context, c *Client) error {
-				return c.UpdateVM(ctx, &UpdateRequestBody{})
-			},
-			wantErr:      "596",
-			wantRequests: 1,
-		},
 		{
 			// PVE answers the start sent again with a task that finds the VM running
 			name:         "start that ran",
