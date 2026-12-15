@@ -9,13 +9,13 @@ package tasks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
 
-	retrylib "github.com/avast/retry-go/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -518,7 +518,7 @@ func (c *deadlineAfterProxyAnswer) DoRequest(_ context.Context, _, _ string, _, 
 
 	c.expire(context.DeadlineExceeded)
 
-	return retrylib.Error{context.DeadlineExceeded, &api.HTTPError{Code: 596, Message: "Broken pipe"}}
+	return errors.Join(context.DeadlineExceeded, &api.HTTPError{Code: 596, Message: "Broken pipe"})
 }
 
 // TestWaitForTask_TimeoutNamesTheProxyAnswerTheDeadlineCut checks that a wait whose deadline cuts a poll short after a
