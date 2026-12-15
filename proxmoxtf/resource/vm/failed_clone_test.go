@@ -45,7 +45,9 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 		cloneLost    bool
 		running      bool
 		haManaged    bool
+		protected    bool
 		destroyFails string
+		destroyGone  bool
 		wantRemoved  []string // after the clone; images may be removed in any order, but before the destroy
 		wantKept     string   // the reason the VM is kept, "" when it is removed
 	}{
@@ -71,6 +73,17 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 			wantKept:  "an HA resource references VM 100",
 		},
 		{
+			name:        "the destroy's answer is lost",
+			destroyGone: true,
+			wantRemoved: []string{freeTestCloudInit, freeTestDisk, "destroy"},
+		},
+		{
+			name:      "the VM is protected",
+			running:   true,
+			protected: true,
+			wantKept:  "VM 100 is protected",
+		},
+		{
 			name:         "the destroy fails",
 			destroyFails: "unable to remove VM 100 - refused by the test",
 			wantRemoved:  []string{freeTestCloudInit, freeTestDisk, "destroy"},
@@ -88,13 +101,15 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 					"ide2":  "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom",
 				},
 				cloneConfig: map[string]any{
-					"scsi0": freeTestDisk + ",size=10G",
-					"ide2":  freeTestCloudInit + ",media=cdrom",
+					"scsi0":      freeTestDisk + ",size=10G",
+					"ide2":       freeTestCloudInit + ",media=cdrom",
+					"protection": map[bool]int{false: 0, true: 1}[tt.protected],
 				},
 				cloneLost:    tt.cloneLost,
 				running:      tt.running,
 				haManaged:    tt.haManaged,
 				destroyFails: tt.destroyFails,
+				destroyGone:  tt.destroyGone,
 				updateFails:  updateFails,
 				volumes:      map[string]freeTestVolume{},
 			}
@@ -150,14 +165,14 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 				assert.Empty(t, d.Id(), "the VM is removed, so the resource has no ID")
 				assert.False(t, vmExists, "VM 100 is destroyed")
 				assert.Empty(t, pve.left(), "no image of VM 100 is left")
-				assert.NotContains(t, text, "is kept")
+				assert.NotContains(t, text, "may be left")
 
 				return
 			}
 
 			assert.Equal(t, "100", d.Id(), "the kept VM keeps the resource's ID")
 			assert.True(t, vmExists, "VM 100 is kept")
-			assert.Contains(t, text, "VM 100 is kept after the create failed")
+			assert.Contains(t, text, "VM 100 may be left after the create failed")
 			assert.Contains(t, text, tt.wantKept)
 		})
 	}

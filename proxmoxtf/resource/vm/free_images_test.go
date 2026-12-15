@@ -82,6 +82,8 @@ type fakePVE struct {
 	updateFails string
 	// destroyFails, when set, is the exit status of VM 100's destroy, which then leaves the VM.
 	destroyFails string
+	// destroyGone answers VM 100's destroy as PVE answers one sent again after an earlier copy destroyed the VM.
+	destroyGone bool
 	// destroyQuery is the query of VM 100's last destroy.
 	destroyQuery url.Values
 }
@@ -330,6 +332,18 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 
 		f.removed = append(f.removed, "destroy")
 		f.destroyQuery = r.URL.Query()
+
+		if f.destroyGone {
+			f.config = nil
+
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+				"data": nil, "message": "Configuration file 'nodes/pve/qemu-server/100.conf' does not exist\n",
+			}))
+
+			return
+		}
 
 		if f.destroyFails != "" {
 			if f.tasks == nil {

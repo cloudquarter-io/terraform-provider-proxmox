@@ -8,6 +8,7 @@ package resource
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/vms"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/retry"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/types"
@@ -37,8 +39,8 @@ func vmCloneFoundMade(foundMade *bool) retry.Option {
 // the half-made VM as a tainted resource, which only a destroy and a new create clear. Instead it removes the VM the
 // clone made on vmID, without leaving its disk images, and clears the resource's ID, so that the next create clones
 // afresh; the create still fails with createDiags. It keeps the VM and the ID, adding an error that says why, when the
-// clone was found made rather than seen made, when an HA resource references the VM, and when the removal fails or
-// its outcome is unknown. Every step is bounded by ctx, the create's.
+// clone was found made rather than seen made, when an HA resource references the VM or it is protected, and when the
+// removal fails or its outcome is unknown. Every step is bounded by ctx, the create's.
 func vmRemoveFailedClone(
 	ctx context.Context,
 	client proxmox.Client,
@@ -52,8 +54,8 @@ func vmRemoveFailedClone(
 	if removalDiags.HasError() {
 		return append(append(createDiags, diag.Diagnostic{
 			Severity: diag.Error,
-			Summary:  fmt.Sprintf("VM %d is kept after the create failed", vmID),
-			Detail:   "It was not removed; the diagnostics that follow say why.",
+			Summary:  fmt.Sprintf("VM %d may be left after the create failed", vmID),
+			Detail:   "Its removal failed or could not be confirmed; the diagnostics that follow say why.",
 		}), removalDiags...)
 	}
 
@@ -94,6 +96,16 @@ func vmRemoveClone(
 
 	vmAPI := client.Node(nodeName).VM(vmID)
 
+	vmConfig, err := vmAPI.GetVM(ctx)
+	if err != nil {
+		return diag.FromErr(err)
+	}
+
+	// PVE refuses to destroy a protected VM.
+	if vmConfig.DeletionProtection != nil && bool(*vmConfig.DeletionProtection) {
+		return diag.Errorf("VM %d is protected", vmID)
+	}
+
 	status, err := vmAPI.GetVMStatus(ctx)
 	if err != nil {
 		return diag.FromErr(err)
@@ -114,5 +126,11 @@ func vmRemoveClone(
 		return diags
 	}
 
-	return append(diags, sdkresource.TaskResultDiags(vmAPI.DeleteVM(ctx, false, true), "VM delete")...)
+	// A destroy sent again after its answer was lost finds the VM gone.
+	deleteResult := vmAPI.DeleteVM(ctx, false, true)
+	if errors.Is(deleteResult.Err(), api.ErrResourceDoesNotExist) {
+		return diags
+	}
+
+	return append(diags, sdkresource.TaskResultDiags(deleteResult, "VM delete")...)
 }
