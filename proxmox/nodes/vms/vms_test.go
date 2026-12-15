@@ -271,6 +271,18 @@ func TestVMWriteWhoseAnswerWasLost(t *testing.T) {
 			wantRequests: 2,
 		},
 		{
+			// only the VM's own "already running" counts as started
+			name:  "start that did not run, whose retry fails another way",
+			route: start,
+			writes: []sent{
+				{answer: 596},
+				{runs: true, exit: "QEMU storage daemon vm-100-efi-enroll already running with PID 1 (left over process?)"},
+			},
+			call:         startVM,
+			wantErr:      "QEMU storage daemon",
+			wantRequests: 2,
+		},
+		{
 			// with no lost answer, a VM found running is not this start's doing
 			name:         "start of a running VM",
 			route:        start,
