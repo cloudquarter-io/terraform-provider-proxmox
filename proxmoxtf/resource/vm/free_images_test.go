@@ -7,6 +7,7 @@
 package resource
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -47,7 +48,7 @@ type freeTestVolume struct {
 	ctime int64 // 0: the storage reports none
 }
 
-// fakePVE serves node pve with VM 100, datastore nfs (seen from any node), the cluster's HA and replication state and
+// fakePVE serves VM 100 on one node, datastore nfs (seen from any node), the cluster's HA and replication state and
 // VMID check, a stop, config update, migration and destroy of VM 100, and a clone of VM 9000 (from any node) and a
 // create, which fail unless cloneConfig makes the clone. Each request that removes an image or changes a VM is recorded
 // in order.
@@ -94,6 +95,40 @@ type fakePVE struct {
 	// migrateStalls leaves every migration of VM 100 unanswered until the client gives up on it; with migrateLocks, the
 	// migration runs on meanwhile, holding the VM's lock.
 	migrateStalls, migrateLocks bool
+	// migrateMoves, when set, is the node a migration of VM 100 moves it to, whatever its answer.
+	migrateMoves string
+	// node is the node VM 100 is on, pve when empty. Every other node answers for VM 100 as for a VM it does not have.
+	node string
+	// destroyMoves, when set, is the node VM 100 moves to just before its first destroy reaches it, as when a migration
+	// ends meanwhile.
+	destroyMoves string
+	// hidden leaves VM 100 out of the cluster's resources, as for a VM the token cannot see.
+	hidden bool
+	// retired makes the check of a free VMID answer as PVE does for one a guest held before.
+	retired bool
+}
+
+// vmNode returns the node VM 100 is on.
+func (f *fakePVE) vmNode() string {
+	return cmp.Or(f.node, "pve")
+}
+
+// vmMissing answers a request for VM 100 on node as PVE answers when the node does not have it, and reports whether it
+// did.
+func (f *fakePVE) vmMissing(t *testing.T, w http.ResponseWriter, node string) bool {
+	t.Helper()
+
+	if f.config != nil && node == f.vmNode() {
+		return false
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusInternalServerError)
+	assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+		"data": nil, "message": "Configuration file 'nodes/" + node + "/qemu-server/100.conf' does not exist\n",
+	}))
+
+	return true
 }
 
 func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
@@ -107,12 +142,11 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	mux := http.NewServeMux()
 	testEnded := make(chan struct{})
 
-	mux.HandleFunc("GET /api2/json/nodes/pve/qemu/100/config", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api2/json/nodes/{node}/qemu/100/config", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
-		if f.config == nil {
-			http.Error(w, "Configuration file 'nodes/pve/qemu-server/100.conf' does not exist", http.StatusInternalServerError)
+		if f.vmMissing(t, w, r.PathValue("node")) {
 			return
 		}
 
@@ -122,12 +156,11 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, config)
 	})
 
-	mux.HandleFunc("GET /api2/json/nodes/pve/qemu/100/status/current", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /api2/json/nodes/{node}/qemu/100/status/current", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
-		if f.config == nil {
-			http.Error(w, "Configuration file 'nodes/pve/qemu-server/100.conf' does not exist", http.StatusInternalServerError)
+		if f.vmMissing(t, w, r.PathValue("node")) {
 			return
 		}
 
@@ -175,6 +208,10 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		if f.migrateLocks {
 			f.config["lock"] = "migrate"
 		}
+
+		if f.migrateMoves != "" {
+			f.node = f.migrateMoves
+		}
 		f.mu.Unlock()
 
 		if f.migrateStalls {
@@ -204,8 +241,8 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		defer f.mu.Unlock()
 
 		data := []map[string]any{}
-		if f.config != nil {
-			data = append(data, map[string]any{"id": "qemu/100", "type": "qemu", "vmid": 100, "node": "pve", "status": "stopped"})
+		if f.config != nil && !f.hidden {
+			data = append(data, map[string]any{"id": "qemu/100", "type": "qemu", "vmid": 100, "node": f.vmNode(), "status": "stopped"})
 		}
 
 		writeData(w, data)
@@ -218,12 +255,22 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		f.checks++
 
 		vmID := r.URL.Query().Get("vmid")
-		if f.config != nil || (f.heldFrom > 0 && f.checks >= f.heldFrom) {
-			http.Error(w, "VM "+vmID+" already exists", http.StatusBadRequest)
-			return
+
+		// PVE refuses the VMID as a parameter.
+		refuse := func(reason string) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": nil, "errors": map[string]any{"vmid": reason}}))
 		}
 
-		writeData(w, vmID)
+		switch {
+		case f.config != nil || (f.heldFrom > 0 && f.checks >= f.heldFrom):
+			refuse("VM " + vmID + " already exists")
+		case f.retired:
+			refuse("guest ID " + vmID + " was used before")
+		default:
+			writeData(w, vmID)
+		}
 	})
 
 	mux.HandleFunc("GET /api2/json/nodes/pve/time", func(w http.ResponseWriter, _ *http.Request) {
@@ -375,13 +422,28 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 
 	const destroyUPID = "UPID:pve:00001234:00005678:6B200000:qmdestroy:100:root@pam:"
 
-	// The destroy's path ends in a slash: its parameters are a query on "<vm>/".
-	mux.HandleFunc("DELETE /api2/json/nodes/pve/qemu/100/{$}", func(w http.ResponseWriter, r *http.Request) {
+	// The destroy's path ends in a slash: its parameters are a query on "<vm>/". It is recorded as "destroy" on pve, and
+	// as "destroy on <node>" on another node.
+	mux.HandleFunc("DELETE /api2/json/nodes/{node}/qemu/100/{$}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
-		f.removed = append(f.removed, "destroy")
+		node := r.PathValue("node")
+		if node == "pve" {
+			f.removed = append(f.removed, "destroy")
+		} else {
+			f.removed = append(f.removed, "destroy on "+node)
+		}
+
 		f.destroyQuery = r.URL.Query()
+
+		if f.destroyMoves != "" {
+			f.node, f.destroyMoves = f.destroyMoves, ""
+		}
+
+		if f.vmMissing(t, w, node) {
+			return
+		}
 
 		if f.destroyGone {
 			f.config = nil

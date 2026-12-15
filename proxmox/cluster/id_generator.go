@@ -98,7 +98,7 @@ func (g IDGenerator) NextID(ctx context.Context) (int, error) {
 
 	id, err := retry.NewWithData[*int](
 		retry.OnRetry(func(_ uint, err error) {
-			if isIDTaken(err) && newID != nil {
+			if IsIDTaken(err) && newID != nil {
 				// skip ahead: nextid reserves nothing, so lowest free may already be handed out
 				newID, err = g.nextFreeIDAfter(ctx, *newID)
 			}
@@ -170,19 +170,24 @@ func (g IDGenerator) nextFreeIDAfter(ctx context.Context, after int) (*int, erro
 			return free, nil
 		}
 
-		if !isIDTaken(err) {
+		if !IsIDTaken(err) {
 			return nil, err
 		}
 	}
 }
 
-// isIDTaken matches the nextid rejections of an unusable ID: "already exists" before PVE 9.3, the other two since.
-func isIDTaken(err error) bool {
+// IsIDTaken matches the nextid rejections of an unusable ID: one a guest holds (see IsIDInUse), and, since PVE 9.3,
+// one a guest held before, under the cluster's unique next-id option.
+func IsIDTaken(err error) bool {
+	return IsIDInUse(err) || strings.Contains(err.Error(), "was used before")
+}
+
+// IsIDInUse matches the nextid rejection of an ID a guest holds: "already exists" before PVE 9.3, "already in use"
+// since.
+func IsIDInUse(err error) bool {
 	msg := err.Error()
 
-	return strings.Contains(msg, "already exists") ||
-		strings.Contains(msg, "already in use") ||
-		strings.Contains(msg, "was used before")
+	return strings.Contains(msg, "already exists") || strings.Contains(msg, "already in use")
 }
 
 func nextSequentialID(seqFName string) (*int, error) {

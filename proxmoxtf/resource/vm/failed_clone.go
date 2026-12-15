@@ -18,6 +18,7 @@ import (
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
+	"github.com/bpg/terraform-provider-proxmox/proxmox/cluster"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/nodes/vms"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/retry"
 	"github.com/bpg/terraform-provider-proxmox/proxmox/types"
@@ -68,7 +69,11 @@ func vmRemoveFailedClone(
 	return append(createDiags, removalDiags...)
 }
 
-// vmRemoveClone removes the VM the create cloned on vmID: see vmRemoveFailedClone.
+// vmRemoveClone removes the VM the create cloned on vmID, made on nodeName: see vmRemoveFailedClone.
+//
+// The removal is done only once the VMID is free cluster-wide. A node answers for a VM that has left it, as a
+// migration moves it, as it answers for a VM destroyed. When the VM is on another node, it is removed there, once per
+// node; otherwise it is kept.
 func vmRemoveClone(
 	ctx context.Context,
 	client proxmox.Client,
@@ -94,9 +99,78 @@ func vmRemoveClone(
 		return diag.Errorf("an HA resource references VM %d", vmID)
 	}
 
+	var diags diag.Diagnostics
+
+	tried := map[string]bool{}
+
+	for {
+		tried[nodeName] = true
+
+		diags = append(diags, vmRemoveCloneFrom(ctx, client, d, nodeName, vmID)...)
+		if diags.HasError() {
+			return diags
+		}
+
+		heldOn, err := vmHeldOn(ctx, client, vmID)
+		if err != nil {
+			return append(diags, diag.FromErr(err)...)
+		}
+
+		if heldOn == "" {
+			return diags
+		}
+
+		if tried[heldOn] {
+			return append(diags, diag.Errorf("VM %d is still on node %s after its destroy", vmID, heldOn)...)
+		}
+
+		nodeName = heldOn
+	}
+}
+
+// vmHeldOn returns the node that holds VM vmID, or "" when the VMID is free cluster-wide.
+func vmHeldOn(ctx context.Context, client proxmox.Client, vmID int) (string, error) {
+	nodeName, err := client.Cluster().GetVMNodeName(ctx, vmID)
+	if err == nil {
+		return *nodeName, nil
+	}
+
+	if !errors.Is(err, cluster.ErrVMDoesNotExist) {
+		return "", err
+	}
+
+	// The cluster's resources omit guests the client cannot see; the VMID check covers them all.
+	_, err = client.Cluster().GetNextID(ctx, &vmID)
+
+	switch {
+	case err == nil:
+		return "", nil
+	case cluster.IsIDInUse(err):
+		return "", fmt.Errorf("VM %d is held on a node the client cannot see: %w", vmID, err)
+	case cluster.IsIDTaken(err):
+		// No guest holds the VMID; one held it before.
+		return "", nil
+	default:
+		return "", err
+	}
+}
+
+// vmRemoveCloneFrom removes VM vmID from nodeName, unless it is protected or locked. A VM the node does not have is
+// left to the caller to find.
+func vmRemoveCloneFrom(
+	ctx context.Context,
+	client proxmox.Client,
+	d *schema.ResourceData,
+	nodeName string,
+	vmID int,
+) diag.Diagnostics {
 	vmAPI := client.Node(nodeName).VM(vmID)
 
 	vmConfig, err := vmAPI.GetVM(ctx)
+	if errors.Is(err, api.ErrResourceDoesNotExist) {
+		return nil
+	}
+
 	if err != nil {
 		return diag.FromErr(err)
 	}
@@ -106,8 +180,7 @@ func vmRemoveClone(
 		return diag.Errorf("VM %d is protected", vmID)
 	}
 
-	// PVE refuses to destroy a locked VM too. A VM still migrating can also leave the node before the destroy reaches
-	// it, which would answer as for a VM already destroyed.
+	// PVE refuses to destroy a locked VM too.
 	if vmConfig.Lock != nil && *vmConfig.Lock != "" {
 		return diag.Errorf("VM %d is locked (%s)", vmID, *vmConfig.Lock)
 	}
@@ -132,7 +205,8 @@ func vmRemoveClone(
 		return diags
 	}
 
-	// A destroy sent again after its answer was lost finds the VM gone.
+	// A destroy sent again after its answer was lost finds the VM gone, as does one that reaches the node after the VM
+	// left it.
 	deleteResult := vmAPI.DeleteVM(ctx, false, true)
 	if errors.Is(deleteResult.Err(), api.ErrResourceDoesNotExist) {
 		return diags

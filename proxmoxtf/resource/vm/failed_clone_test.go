@@ -203,29 +203,74 @@ func isImage(removal string) bool {
 
 // TestVMCreateClone_RemovesTheVMWhenItsMigrateFails verifies that a clone made on the source node, to be migrated to
 // the target node as its storage is not shared, is removed from the source node when its migration fails, also at the
-// create's deadline, and leaves no resource ID; and that a VM whose migration still runs is kept, with its ID.
+// create's deadline, and leaves no resource ID; that a VM the migration moved to the target node meanwhile is removed
+// there; and that a VM whose migration still runs, or that moved where the client cannot see it, is kept, with its ID.
 func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 	t.Parallel()
 
 	const migrateFails = "migration aborted: refused by the test"
 
+	removed := []string{"clone", "migrate", freeTestDisk, "destroy"}
+
 	tests := []struct {
 		name          string
 		migrateStalls bool
+		migrateMoves  string
 		migrateLocks  bool
+		destroyMoves  string
+		hidden        bool
+		retired       bool
 		timeoutClone  int
 		wantFailure   string
+		wantRemovals  []string
 		wantKept      string // the reason the VM is kept, "" when it is removed
 	}{
-		{name: "the migrate fails", wantFailure: migrateFails},
-		{name: "the create's deadline passes", migrateStalls: true, timeoutClone: 5, wantFailure: "context deadline exceeded"},
+		{name: "the migrate fails", wantFailure: migrateFails, wantRemovals: removed},
+		{
+			name:          "the create's deadline passes",
+			migrateStalls: true,
+			timeoutClone:  5,
+			wantFailure:   "context deadline exceeded",
+			wantRemovals:  removed,
+		},
+		{
+			name:         "the VMID is found used before once the VM is destroyed",
+			retired:      true,
+			wantFailure:  migrateFails,
+			wantRemovals: removed,
+		},
 		{
 			name:          "the migration still runs at the create's deadline",
 			migrateStalls: true,
 			migrateLocks:  true,
 			timeoutClone:  5,
 			wantFailure:   "context deadline exceeded",
+			wantRemovals:  []string{"clone", "migrate"},
 			wantKept:      "VM 100 is locked (migrate)",
+		},
+		{
+			name:          "the migration ends as the destroy is sent",
+			migrateStalls: true,
+			destroyMoves:  "pve2",
+			timeoutClone:  5,
+			wantFailure:   "context deadline exceeded",
+			wantRemovals:  append(slices.Clone(removed), "destroy on pve2"),
+		},
+		{
+			name:         "the migration ends though its answer says it failed",
+			migrateMoves: "pve2",
+			wantFailure:  migrateFails,
+			wantRemovals: []string{"clone", "migrate", freeTestDisk, "destroy on pve2"},
+		},
+		{
+			name:          "the migration ends as the destroy is sent, on a node the client cannot see",
+			migrateStalls: true,
+			destroyMoves:  "pve2",
+			hidden:        true,
+			timeoutClone:  5,
+			wantFailure:   "context deadline exceeded",
+			wantRemovals:  removed,
+			wantKept:      "VM 100 is held on a node the client cannot see",
 		},
 	}
 
@@ -242,6 +287,10 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 				migrateFails:  migrateFails,
 				migrateStalls: tt.migrateStalls,
 				migrateLocks:  tt.migrateLocks,
+				migrateMoves:  tt.migrateMoves,
+				destroyMoves:  tt.destroyMoves,
+				hidden:        tt.hidden,
+				retired:       tt.retired,
 				volumes:       map[string]freeTestVolume{},
 			}
 			_, apiClient := pve.serve(t)
@@ -270,8 +319,9 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 			vmExists := pve.config != nil
 			pve.mu.Unlock()
 
+			assert.Equal(t, tt.wantRemovals, pve.removals())
+
 			if tt.wantKept != "" {
-				assert.Equal(t, []string{"clone", "migrate"}, pve.removals())
 				assert.Equal(t, "100", d.Id(), "the kept VM keeps the resource's ID")
 				assert.True(t, vmExists, "VM 100 is kept")
 				assert.Contains(t, text, "VM 100 may be left after the create failed")
@@ -280,10 +330,8 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 				return
 			}
 
-			assert.Equal(t, []string{"clone", "migrate", freeTestDisk, "destroy"}, pve.removals())
-
 			assert.Empty(t, d.Id(), "the VM is removed, so the resource has no ID")
-			assert.False(t, vmExists, "VM 100 is destroyed on the source node")
+			assert.False(t, vmExists, "VM 100 is destroyed")
 			assert.Empty(t, pve.left(), "no image of VM 100 is left")
 		})
 	}
