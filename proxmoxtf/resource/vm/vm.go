@@ -2509,10 +2509,14 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 
 	d.SetId(strconv.Itoa(vmID))
 
-	// A step below that fails leaves the VM half made: see vmRemoveFailedClone.
+	// A step below that fails leaves the VM half made: see vmRemoveFailedClone. The step may have failed at the
+	// create's deadline, so the removal is bounded as a destroy is.
 	defer func() {
 		if createDiags.HasError() && d.Id() != "" {
-			createDiags = vmRemoveFailedClone(ctx, client, d, nodeName, vmID, cloneFoundMade, createDiags)
+			removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmDestroyTimeout(d))
+			defer cancel()
+
+			createDiags = vmRemoveFailedClone(removeCtx, client, d, nodeName, vmID, cloneFoundMade, createDiags)
 		}
 	}()
 
@@ -7701,18 +7705,18 @@ func vmRefreshPendingDiskConfig(
 	return nil
 }
 
+// vmDestroyTimeout returns how long a destroy of the VM may take: its stop or shutdown, the longer, and the rest.
+func vmDestroyTimeout(d *schema.ResourceData) time.Duration {
+	timeout := max(d.Get(mkTimeoutStopVM).(int), d.Get(mkTimeoutShutdownVM).(int))
+
+	return time.Duration(timeout)*time.Second + shutdownForceStopGrace
+}
+
 func vmDelete(ctx context.Context, d *schema.ResourceData, m any) diag.Diagnostics {
-	timeout := d.Get(mkTimeoutStopVM).(int)
-	shutdownTimeout := d.Get(mkTimeoutShutdownVM).(int)
-
-	if shutdownTimeout > timeout {
-		timeout = shutdownTimeout
-	}
-
 	// reset the default timeout for the delete operation
 	ctx = context.WithoutCancel(ctx)
 
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second+shutdownForceStopGrace)
+	ctx, cancel := context.WithTimeout(ctx, vmDestroyTimeout(d))
 	defer cancel()
 
 	config := m.(proxmoxtf.ProviderConfiguration)

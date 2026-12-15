@@ -80,6 +80,8 @@ type fakePVE struct {
 	running bool
 	// updateFails is PVE's answer to every config update of VM 100, which fails.
 	updateFails string
+	// updateStalls leaves every config update of VM 100 unanswered until the client gives up on it.
+	updateStalls bool
 	// destroyFails, when set, is the exit status of VM 100's destroy, which then leaves the VM.
 	destroyFails string
 	// destroyGone answers VM 100's destroy as PVE answers one sent again after an earlier copy destroyed the VM.
@@ -97,6 +99,7 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	}
 
 	mux := http.NewServeMux()
+	testEnded := make(chan struct{})
 
 	mux.HandleFunc("GET /api2/json/nodes/pve/qemu/100/config", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
@@ -144,7 +147,16 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		writeData(w, []map[string]any{})
 	})
 
-	mux.HandleFunc("POST /api2/json/nodes/pve/qemu/100/config", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /api2/json/nodes/pve/qemu/100/config", func(w http.ResponseWriter, r *http.Request) {
+		if f.updateStalls {
+			select {
+			case <-r.Context().Done():
+			case <-testEnded:
+			}
+
+			return
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": nil, "message": f.updateFails}))
@@ -377,6 +389,8 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 
 	server := httptest.NewTLSServer(mux)
 	t.Cleanup(server.Close)
+	// before the server closes, which waits for its handlers
+	t.Cleanup(func() { close(testEnded) })
 
 	conn, err := api.NewConnection(server.URL, true, "", nil)
 	require.NoError(t, err)

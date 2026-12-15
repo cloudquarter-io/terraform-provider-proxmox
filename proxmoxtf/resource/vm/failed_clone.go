@@ -40,7 +40,7 @@ func vmCloneFoundMade(foundMade *bool) retry.Option {
 // clone made on vmID, without leaving its disk images, and clears the resource's ID, so that the next create clones
 // afresh; the create still fails with createDiags. It keeps the VM and the ID, adding an error that says why, when the
 // clone was found made rather than seen made, when an HA resource references the VM or it is protected, and when the
-// removal fails or its outcome is unknown. Every step is bounded by ctx, the create's.
+// removal fails or its outcome is unknown. Every step is bounded by ctx.
 func vmRemoveFailedClone(
 	ctx context.Context,
 	client proxmox.Client,

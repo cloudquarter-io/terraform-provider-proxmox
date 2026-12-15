@@ -7,6 +7,7 @@
 package resource
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func diagsText(diags diag.Diagnostics) string {
 // TestVMCreateClone_RemovesTheVMWhenALaterStepFails verifies that a clone whose config update fails is removed, with
 // its disk images, and leaves no resource ID, so that the next create clones afresh; and that the VM and the ID are
 // kept, with an error that says so, when the VM may not be the clone's own, when an HA resource references it, and when
-// its destroy fails.
+// its destroy fails. A create that fails at its own deadline removes the VM all the same.
 func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 	t.Parallel()
 
@@ -48,6 +49,9 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 		protected    bool
 		destroyFails string
 		destroyGone  bool
+		updateStalls bool
+		timeoutClone int      // the create's timeout_clone, 0 for the default
+		wantFailure  string   // the create's own failure, updateFails when ""
 		wantRemoved  []string // after the clone; images may be removed in any order, but before the destroy
 		wantKept     string   // the reason the VM is kept, "" when it is removed
 	}{
@@ -84,6 +88,13 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 			wantKept:  "VM 100 is protected",
 		},
 		{
+			name:         "the create's deadline passes",
+			updateStalls: true,
+			timeoutClone: 5,
+			wantFailure:  "context deadline exceeded",
+			wantRemoved:  []string{freeTestCloudInit, freeTestDisk, "destroy"},
+		},
+		{
 			name:         "the destroy fails",
 			destroyFails: "unable to remove VM 100 - refused by the test",
 			wantRemoved:  []string{freeTestCloudInit, freeTestDisk, "destroy"},
@@ -111,6 +122,7 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 				destroyFails: tt.destroyFails,
 				destroyGone:  tt.destroyGone,
 				updateFails:  updateFails,
+				updateStalls: tt.updateStalls,
 				volumes:      map[string]freeTestVolume{},
 			}
 			_, apiClient := pve.serve(t)
@@ -118,17 +130,24 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 			config, err := proxmoxtf.NewProviderConfiguration(apiClient, noSSH{}, "", cluster.IDGeneratorConfig{})
 			require.NoError(t, err)
 
-			d := schema.TestResourceDataRaw(t, VM().Schema, map[string]any{
+			raw := map[string]any{
 				mkNodeName: "pve",
 				mkVMID:     100,
 				mkClone:    []any{map[string]any{mkCloneVMID: 9000, mkCloneRetries: 2}},
-			})
+			}
+			if tt.timeoutClone > 0 {
+				raw[mkTimeoutClone] = tt.timeoutClone
+			}
+
+			d := schema.TestResourceDataRaw(t, VM().Schema, raw)
 
 			diags := vmCreate(t.Context(), d, config)
 			require.True(t, diags.HasError(), "the config update fails")
 
+			wantFailure := cmp.Or(tt.wantFailure, updateFails)
+
 			text := diagsText(diags)
-			assert.Contains(t, text, updateFails, "the create's own failure is returned")
+			assert.Contains(t, text, wantFailure, "the create's own failure is returned")
 
 			removals := pve.removals()
 			require.NotEmpty(t, removals)
