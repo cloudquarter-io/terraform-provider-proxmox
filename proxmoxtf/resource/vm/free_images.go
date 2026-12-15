@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -175,13 +176,14 @@ func vmFreeLeftoverCloudInit(ctx context.Context, vmAPI *vms.Client, vmID int, d
 	return nil
 }
 
-// vmFreeOrphanImagesBeforeCreate removes, before a VM is cloned or created onto the VMID, the VMID's cloud-init images
-// on the datastores while no VM holds the VMID: PVE left them behind when it timed out removing them, and the new VM's
-// cloud-init drive cannot be created while one is there. The cloud-init image is the only one named by the VMID alone;
-// PVE gives every other new image a free name. Before each removal, PVE's cluster-wide check must find the VMID free,
-// and the image must be older than the time read before the first check, so an image of a VM made on the VMID is kept,
-// as is one whose storage reports no creation time. The nodes are those whose view of the datastores the VM's images
-// are created through, the first one giving the time. When it cannot, the VM is made as before.
+// vmFreeOrphanImagesBeforeCreate removes, before a VM is cloned or created onto the VMID, the VMID's images
+// ("vm-<vmid>-…") on the datastores while no VM holds the VMID: PVE left them behind when it timed out removing them,
+// after a destroy or a failed clone. The new VM's cloud-init drive cannot be created while its image is there, and
+// any other image would stay beside the new VM, unreferenced, until its destroy. Before each removal, PVE's
+// cluster-wide check must find the VMID free, and the image must be older than the time read before the first check,
+// so an image of a VM made on the VMID is kept, as is one whose storage reports no creation time. PVE owns an image
+// by its name, as its destroy with unreferenced disks does. The nodes are those whose view of the datastores the VM's
+// images are created through, the first one giving the time. When it cannot, the VM is made as before.
 func vmFreeOrphanImagesBeforeCreate(
 	ctx context.Context,
 	client proxmox.Client,
@@ -204,13 +206,14 @@ func vmFreeOrphanImagesBeforeCreate(
 	}
 
 	createdBefore := time.Time(nodeTime.UTCTime).Unix()
-	cloudInitImage := fmt.Sprintf("vm-%d-cloudinit", vmID)
+	vmImage := fmt.Sprintf("vm-%d-", vmID)
 
 	// heldErr is why the VMID was not found free, which leaves every image in place from then on.
 	var heldErr error
 
 	free := func(image *storage.DatastoreFileListResponseData) bool {
-		if heldErr != nil || !strings.Contains(image.VolumeID, cloudInitImage) ||
+		_, volumeName, _ := strings.Cut(image.VolumeID, ":")
+		if heldErr != nil || !strings.HasPrefix(path.Base(volumeName), vmImage) ||
 			image.CreationTime == nil || *image.CreationTime >= createdBefore {
 			return false
 		}
@@ -264,9 +267,9 @@ func volumeDatastores(fileVolumes ...string) []string {
 }
 
 // vmFreeOrphanImagesBeforeClone returns vmFreeOrphanImagesBeforeCreate for a clone of VM cloneVMID onto vmID: on the
-// clone's target datastore, or the datastore of the source VM's cloud-init drive when it has none, and the datastore
-// of the cloud-init drive to add, through the target node and the source node. It runs before the clone and before
-// each retry of it, whose failed attempt may have left the cloud-init image behind.
+// clone's target datastore, or the datastores of the source VM's disks when it has none, and the datastore of the
+// cloud-init drive to add, through the target node and the source node. It runs before the clone and before each
+// retry of it, whose failed attempt may have left its images behind.
 func vmFreeOrphanImagesBeforeClone(
 	ctx context.Context,
 	client proxmox.Client,
@@ -300,10 +303,9 @@ func vmFreeOrphanImagesBeforeClone(
 			return func(context.Context) diag.Diagnostics { return nil }
 		}
 
-		for _, device := range sourceConfig.StorageDevices {
-			if device != nil && device.IsCloudInitDrive(cloneVMID) {
-				volumes = append(volumes, device.FileVolume)
-			}
+		_, sourceDatastores := vmConfigVolumes(sourceConfig, cloneVMID)
+		for _, datastoreID := range sourceDatastores {
+			volumes = append(volumes, datastoreID+":")
 		}
 	}
 

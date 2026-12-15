@@ -66,7 +66,7 @@ type fakePVE struct {
 	// source is the config of VM 9000 on pve, the source of a clone.
 	source map[string]any
 	// leakFirst is how many clones or creates, from the first, run as a task that times out on the storage's lock and
-	// leaves the new VM's cloud-init image behind, as PVE's cleanup does when its removal times out too.
+	// leaves the new VM's cloud-init image and EFI disk behind, as PVE's cleanup does when its removal times out too.
 	leakFirst int
 	nfsShared bool
 	made      int
@@ -295,6 +295,7 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 			}
 
 			f.volumes[freeTestCloudInit] = freeTestVolume{vmID: 100, ctime: freeTestNow - 1}
+			f.volumes[freeTestEFIDisk] = freeTestVolume{vmID: 100, ctime: freeTestNow - 1}
 
 			node := r.PathValue("node")
 			if node == "" {
@@ -525,10 +526,10 @@ func TestVMFreeLeftoverCloudInit(t *testing.T) {
 	}
 }
 
-// TestVMFreeOrphanImagesBeforeCreate verifies that, while PVE finds the VMID free, its cloud-init images older than the
-// check are removed before a VM is made on it; that its newer cloud-init images, those without a creation time, its
-// other images and another VM's are kept; and that nothing is removed once PVE finds the VMID held, also by a VM the
-// token cannot see.
+// TestVMFreeOrphanImagesBeforeCreate verifies that, while PVE finds the VMID free, its images older than the check are
+// removed before a VM is made on it; that its newer images, those without a creation time, its template's base images
+// and another VM's are kept; and that nothing is removed once PVE finds the VMID held, also by a VM the token cannot
+// see.
 func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 	t.Parallel()
 
@@ -536,6 +537,9 @@ func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 		cloudInitRaw   = "nfs:100/vm-100-cloudinit.raw"
 		cloudInitVMDK  = "nfs:100/vm-100-cloudinit.vmdk"
 		otherCloudInit = "nfs:101/vm-101-cloudinit.qcow2"
+		newerDisk      = "nfs:100/vm-100-disk-1.raw"
+		baseDisk       = "nfs:100/base-100-disk-2.qcow2"
+		linkedDisk     = "nfs:9000/base-9000-disk-0.qcow2/100/vm-100-disk-3.qcow2"
 	)
 
 	tests := []struct {
@@ -546,15 +550,19 @@ func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 		wantLeft []string
 	}{
 		{
-			name: "the older cloud-init images of a VMID PVE finds free",
+			name: "the older images of a VMID PVE finds free",
 			volumes: map[string]freeTestVolume{
 				freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600},
 				cloudInitRaw:      {vmID: 100, ctime: freeTestNow + 1},
 				cloudInitVMDK:     {vmID: 100},
 				freeTestDisk:      {vmID: 100, ctime: freeTestNow - 3600},
+				freeTestEFIDisk:   {vmID: 100, ctime: freeTestNow - 3600},
+				linkedDisk:        {vmID: 100, ctime: freeTestNow - 3600},
+				newerDisk:         {vmID: 100, ctime: freeTestNow},
+				baseDisk:          {vmID: 100, ctime: freeTestNow - 3600},
 				otherCloudInit:    {vmID: 101, ctime: freeTestNow - 3600},
 			},
-			wantLeft: []string{cloudInitRaw, cloudInitVMDK, freeTestDisk, otherCloudInit},
+			wantLeft: []string{baseDisk, cloudInitRaw, cloudInitVMDK, newerDisk, otherCloudInit},
 		},
 		{
 			name:     "none of a VMID a VM holds",
@@ -625,11 +633,11 @@ func TestVMDelete_RemovesImagesBeforeTheVM(t *testing.T) {
 	)
 }
 
-// TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade verifies that a clone and a custom create remove the VMID's
-// leftover cloud-init image before PVE is asked to make the VM, and again before each retry, whose failed attempt
-// left it behind: from the datastore of the source's cloud-init drive for a clone, and from the datastore of the
-// cloud-init drive to add for a custom create.
-func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
+// TestVMCreate_RemovesLeftoverImagesBeforeTheVMIsMade verifies that a clone and a custom create remove the VMID's
+// leftover images before PVE is asked to make the VM, and again before each retry, whose failed attempt left its own
+// behind: from the datastores of the source's disks for a clone, and from the datastore of the cloud-init drive to add
+// for a custom create.
+func TestVMCreate_RemovesLeftoverImagesBeforeTheVMIsMade(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -644,14 +652,20 @@ func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 			name:     "a clone",
 			raw:      map[string]any{mkClone: []any{map[string]any{mkCloneVMID: 9000}}},
 			source:   map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
-			wantMade: []string{freeTestCloudInit, "clone"},
+			wantMade: []string{freeTestCloudInit, freeTestDisk, "clone"},
+		},
+		{
+			name:     "a clone of a VM without a cloud-init drive",
+			raw:      map[string]any{mkClone: []any{map[string]any{mkCloneVMID: 9000}}},
+			source:   map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2"},
+			wantMade: []string{freeTestCloudInit, freeTestDisk, "clone"},
 		},
 		{
 			name:      "a clone retried",
 			raw:       map[string]any{mkClone: []any{map[string]any{mkCloneVMID: 9000, mkCloneRetries: 2}}},
 			source:    map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
 			leakFirst: 1,
-			wantMade:  []string{freeTestCloudInit, "clone", freeTestCloudInit, "clone"},
+			wantMade:  []string{freeTestCloudInit, freeTestDisk, "clone", freeTestCloudInit, freeTestEFIDisk, "clone"},
 		},
 		{
 			name: "a clone from another node onto shared storage, retried",
@@ -661,7 +675,7 @@ func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 			source:    map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
 			leakFirst: 1,
 			nfsShared: true,
-			wantMade:  []string{freeTestCloudInit, "clone", freeTestCloudInit, "clone"},
+			wantMade:  []string{freeTestCloudInit, freeTestDisk, "clone", freeTestCloudInit, freeTestEFIDisk, "clone"},
 		},
 		{
 			// The clone is made on the source's node, then migrated.
@@ -671,18 +685,18 @@ func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 			}}},
 			source:    map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2", "ide2": "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom"},
 			leakFirst: 1,
-			wantMade:  []string{freeTestCloudInit, "clone", freeTestCloudInit, "clone"},
+			wantMade:  []string{freeTestCloudInit, freeTestDisk, "clone", freeTestCloudInit, freeTestEFIDisk, "clone"},
 		},
 		{
 			name:     "a custom create",
 			raw:      map[string]any{mkInitialization: []any{map[string]any{mkInitializationDatastoreID: "nfs"}}},
-			wantMade: []string{freeTestCloudInit, "create"},
+			wantMade: []string{freeTestCloudInit, freeTestDisk, "create"},
 		},
 		{
 			name:      "a custom create retried",
 			raw:       map[string]any{mkInitialization: []any{map[string]any{mkInitializationDatastoreID: "nfs"}}},
 			leakFirst: 1,
-			wantMade:  []string{freeTestCloudInit, "create", freeTestCloudInit, "create"},
+			wantMade:  []string{freeTestCloudInit, freeTestDisk, "create", freeTestCloudInit, freeTestEFIDisk, "create"},
 		},
 	}
 
@@ -713,7 +727,7 @@ func TestVMCreate_RemovesLeftoverCloudInitBeforeTheVMIsMade(t *testing.T) {
 			require.True(t, diags.HasError(), "the fake refuses to make the VM")
 
 			assert.Equal(t, tt.wantMade, pve.removals())
-			assert.Contains(t, pve.left(), freeTestDisk)
+			assert.Empty(t, pve.left())
 		})
 	}
 }
