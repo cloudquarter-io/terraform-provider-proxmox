@@ -345,6 +345,7 @@ func TestVMWriteWhoseWorkerDidNotStart(t *testing.T) {
 		route        string
 		writes       []sent
 		running      bool // the VM runs before the first write
+		noDeadline   bool // the write's context has no deadline
 		call         func(ctx context.Context, c *Client) error
 		wantErr      string
 		wantRequests int
@@ -391,6 +392,15 @@ func TestVMWriteWhoseWorkerDidNotStart(t *testing.T) {
 			wantErr:      "already running",
 			wantRequests: 2,
 		},
+		{
+			// the start's own attempts
+			name:         "start without a deadline",
+			route:        start,
+			writes:       []sent{notStarted("unable to fork worker - Resource temporarily unavailable"), {runs: true, exit: "OK"}},
+			noDeadline:   true,
+			call:         func(ctx context.Context, c *Client) error { return c.StartVM(ctx, 60).Err() },
+			wantRequests: 2,
+		},
 	}
 
 	for _, tt := range tests {
@@ -407,6 +417,10 @@ func TestVMWriteWhoseWorkerDidNotStart(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
+
+			if tt.noDeadline {
+				ctx = t.Context()
+			}
 
 			err := tt.call(ctx, f.client(t))
 

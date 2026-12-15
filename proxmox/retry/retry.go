@@ -28,7 +28,7 @@ type Operation struct {
 	isTaskDone     func(error) bool
 	retryTaskIf    func(error) bool
 	untilSucceeded bool
-	// beforeRedispatch runs before every dispatch but the first.
+	// beforeRedispatch runs before every dispatch but the first and those sent again because a worker did not start.
 	beforeRedispatch func(ctx context.Context)
 	// notStarted matches an answer that the request's worker did not start.
 	notStarted func(error) bool

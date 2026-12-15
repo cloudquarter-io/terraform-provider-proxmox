@@ -483,7 +483,7 @@ func (c *Client) StartVM(ctx context.Context, timeoutSec int) tasks.TaskResult {
 	// task of a start sent again then fails "already running", which counts as started.
 	op := retry.NewTaskOperation("VM start",
 		retry.WithRetryIf(func(err error) bool {
-			return retry.IsNoWorkerUPID(err) || api.GotNoAnswer(err)
+			return retry.IsWorkerNotStarted(err) || api.GotNoAnswer(err)
 		}),
 		retry.WithResendIfNotStarted(retry.IsWorkerNotStarted),
 		retry.WithAlreadyDoneTaskCheck(retry.ErrorContains(fmt.Sprintf("VM %d already running", c.VMID))),
@@ -514,7 +514,7 @@ func (c *Client) StartVM(ctx context.Context, timeoutSec int) tasks.TaskResult {
 // Returns (nil, nil) if the VM is already running.
 func (c *Client) StartVMAsync(ctx context.Context, timeoutSec int) (*string, error) {
 	op := retry.NewAPICallOperation("VM start",
-		retry.WithRetryIf(retry.ErrorContains("got no worker upid")),
+		retry.WithRetryIf(retry.IsWorkerNotStarted),
 		retry.WithResendIfNotStarted(retry.IsWorkerNotStarted),
 	)
 
