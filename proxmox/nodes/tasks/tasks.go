@@ -218,12 +218,15 @@ func (c *Client) WaitForTask(ctx context.Context, upid string, opts ...TaskWaitO
 		func() (*GetTaskStatusResponseData, error) {
 			status, err := c.GetTaskStatus(ctx, upid)
 
-			// A poll the context cut short says nothing about the polls before it.
+			// A poll the context cut short says nothing about the polls before it, unless a proxy had answered it that
+			// no node did.
 			if ctx.Err() == nil {
 				pollErr = nil
 				if api.GotNoAnswer(err) {
 					pollErr = err
 				}
+			} else if proxyErr, ok := errors.AsType[*api.HTTPError](err); ok && api.GotNoAnswer(proxyErr) {
+				pollErr = proxyErr
 			}
 
 			if err != nil {

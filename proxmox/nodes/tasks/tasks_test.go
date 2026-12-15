@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	retrylib "github.com/avast/retry-go/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -498,4 +499,41 @@ func TestWaitForTask_TimeoutNamesAPollNoNodeAnswered(t *testing.T) {
 	require.Error(t, result.Err())
 	assert.Contains(t, result.Err().Error(), "timeout while waiting for task")
 	assert.Contains(t, result.Err().Error(), "its last status poll failed")
+}
+
+// deadlineAfterProxyAnswer answers the first status poll that the task runs, and ends the second as the client does
+// when its deadline comes while it waits to send a poll again that a proxy answered no node did.
+type deadlineAfterProxyAnswer struct {
+	api.Client
+
+	expire context.CancelCauseFunc
+	polls  int
+}
+
+func (c *deadlineAfterProxyAnswer) DoRequest(_ context.Context, _, _ string, _, responseBody any) error {
+	c.polls++
+	if c.polls == 1 {
+		return json.Unmarshal([]byte(`{"data":{"status":"running"}}`), responseBody) //nolint:wrapcheck // as DoRequest decodes it
+	}
+
+	c.expire(context.DeadlineExceeded)
+
+	return retrylib.Error{context.DeadlineExceeded, &api.HTTPError{Code: 596, Message: "Broken pipe"}}
+}
+
+// TestWaitForTask_TimeoutNamesTheProxyAnswerTheDeadlineCut checks that a wait whose deadline cuts a poll short after a
+// proxy answered it still names that answer.
+func TestWaitForTask_TimeoutNamesTheProxyAnswerTheDeadlineCut(t *testing.T) {
+	t.Parallel()
+
+	ctx, expire := context.WithCancelCause(t.Context())
+	defer expire(nil)
+
+	client := &Client{Client: &deadlineAfterProxyAnswer{expire: expire}}
+
+	result := client.WaitForTask(ctx, testUPID)
+	require.Error(t, result.Err())
+	assert.Contains(t, result.Err().Error(), "timeout while waiting for task")
+	assert.Contains(t, result.Err().Error(), "its last status poll failed")
+	assert.Contains(t, result.Err().Error(), "596")
 }

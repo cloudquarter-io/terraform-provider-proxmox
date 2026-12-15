@@ -9,8 +9,11 @@ package vms
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -106,56 +109,260 @@ func TestCreateVMRetry(t *testing.T) {
 	}
 }
 
-// TestVMWritesThatMayHaveRunAreSentAgain checks that a config update, a start and a disk resize that no node answered
-// are sent again: each does the same when it runs twice.
-func TestVMWritesThatMayHaveRunAreSentAgain(t *testing.T) {
-	t.Parallel()
+// onNode puts the VM client's paths under a node, as the nodes client does.
+type onNode struct {
+	api.Client
+}
 
-	const upid = "UPID:pve:00001234:00005678:AABBCCDD:qmconfig:100:root@pam:"
+func (n onNode) ExpandPath(path string) string {
+	return "nodes/pve/" + path
+}
 
-	type response struct {
-		code    int
-		message string
+// sent is what the fake PVE does with one write: whether the write runs, how its task ends, and what the client
+// is answered (0 is OK with the task's ID).
+type sent struct {
+	runs   bool
+	exit   string
+	answer int
+	// another config update of the VM starts alongside
+	alongside bool
+}
+
+// fakeVMWrites is a PVE node that runs a VM's config updates and starts in tasks, as PVE does, and lists the
+// config update tasks.
+type fakeVMWrites struct {
+	t *testing.T
+
+	mu        sync.Mutex
+	tasks     map[string]string // UPID to exit status
+	listed    []string          // config update tasks the node lists
+	running   bool
+	writes    map[string][]sent // by route
+	requests  map[string]int    // by route
+	listFails bool
+}
+
+func (f *fakeVMWrites) newTask(kind, exit string) string {
+	upid := fmt.Sprintf("UPID:pve:%08X:00005678:AABBCCDD:%s:100:root@pam:", len(f.tasks)+1, kind)
+	f.tasks[upid] = exit
+
+	if kind == "qmconfig" {
+		f.listed = append(f.listed, upid)
 	}
 
+	return upid
+}
+
+func (f *fakeVMWrites) write(route, kind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		f.requests[route]++
+		script := f.writes[route]
+		s := script[min(f.requests[route], len(script))-1]
+
+		var upid string
+
+		if s.runs {
+			exit := s.exit
+
+			if kind == "qmstart" {
+				// PVE finds the VM running only inside the start's task.
+				if f.running {
+					exit = "VM 100 already running"
+				}
+
+				f.running = f.running || exit == "OK"
+			}
+
+			upid = f.newTask(kind, exit)
+		}
+
+		if s.alongside {
+			f.newTask("qmconfig", "OK")
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if s.answer != 0 {
+			w.WriteHeader(s.answer)
+			assert.NoError(f.t, json.NewEncoder(w).Encode(map[string]any{"data": nil}))
+
+			return
+		}
+
+		assert.NoError(f.t, json.NewEncoder(w).Encode(map[string]any{"data": upid}))
+	}
+}
+
+func (f *fakeVMWrites) client(t *testing.T) *Client {
+	t.Helper()
+
+	mux := http.NewServeMux()
+
+	for route, kind := range map[string]string{
+		"POST /api2/json/nodes/pve/qemu/100/config":       "qmconfig",
+		"POST /api2/json/nodes/pve/qemu/100/status/start": "qmstart",
+		"PUT /api2/json/nodes/pve/qemu/100/resize":        "resize",
+	} {
+		mux.HandleFunc(route, f.write(route, kind))
+	}
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		assert.Equal(t, "100", r.URL.Query().Get("vmid"))
+		assert.Equal(t, "qmconfig", r.URL.Query().Get("typefilter"))
+
+		if f.listFails {
+			w.WriteHeader(http.StatusForbidden)
+
+			return
+		}
+
+		var data []map[string]any
+		for _, upid := range slices.Backward(f.listed) {
+			data = append(data, map[string]any{"upid": upid})
+		}
+
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": data}))
+	})
+
+	mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/{what}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+
+		if r.PathValue("what") == "log" {
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": []any{}}))
+
+			return
+		}
+
+		exit, ok := f.tasks[r.PathValue("upid")]
+		assert.True(t, ok, "no task %s", r.PathValue("upid"))
+
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{"status": "stopped", "exitstatus": exit},
+		}))
+	})
+
+	server := httptest.NewTLSServer(mux)
+	t.Cleanup(server.Close)
+
+	conn, err := api.NewConnection(server.URL, true, "", nil)
+	require.NoError(t, err)
+
+	creds, err := api.NewCredentials("", "", "", "user@pve!token=test", "", "")
+	require.NoError(t, err)
+
+	apiClient, err := api.NewClient(creds, conn)
+	require.NoError(t, err)
+
+	return &Client{Client: onNode{apiClient}, VMID: 100}
+}
+
+// TestVMWriteWhoseAnswerWasLost checks what a config update, a start and a disk resize do when no node answered
+// them: each may have run, and none may run twice where that differs from running once.
+func TestVMWriteWhoseAnswerWasLost(t *testing.T) {
+	t.Parallel()
+
+	const (
+		config = "POST /api2/json/nodes/pve/qemu/100/config"
+		start  = "POST /api2/json/nodes/pve/qemu/100/status/start"
+		resize = "PUT /api2/json/nodes/pve/qemu/100/resize"
+	)
+
+	update := func(ctx context.Context, c *Client) error { return c.UpdateVM(ctx, &UpdateRequestBody{}) }
+	startVM := func(ctx context.Context, c *Client) error { return c.StartVM(ctx, 60).Err() }
+
 	tests := []struct {
-		name      string
-		route     string
-		responses []response
-		call      func(ctx context.Context, c *Client) error
+		name         string
+		route        string
+		writes       []sent
+		running      bool // the VM runs before the first write
+		listFails    bool
+		call         func(ctx context.Context, c *Client) error
+		wantErr      string
+		wantRequests int
 	}{
 		{
-			name:      "config update",
-			route:     "POST /api2/json/qemu/100/config",
-			responses: []response{{596, ""}, {http.StatusOK, ""}},
-			call: func(ctx context.Context, c *Client) error {
-				return c.UpdateVM(ctx, &UpdateRequestBody{})
-			},
+			// sending it again could allocate a disk twice: its task is waited for instead
+			name:         "update that ran",
+			route:        config,
+			writes:       []sent{{runs: true, exit: "OK", answer: 596}},
+			call:         update,
+			wantRequests: 1,
 		},
 		{
-			name:      "start",
-			route:     "POST /api2/json/qemu/100/status/start",
-			responses: []response{{596, ""}, {http.StatusOK, ""}},
-			call: func(ctx context.Context, c *Client) error {
-				return c.StartVM(ctx, 60).Err()
-			},
+			name:         "update that ran and failed",
+			route:        config,
+			writes:       []sent{{runs: true, exit: "unable to create image: got lock timeout", answer: 596}},
+			call:         update,
+			wantErr:      "unable to create image",
+			wantRequests: 1,
 		},
 		{
-			// the first start went through, and PVE refuses the second
-			name:      "start that had run",
-			route:     "POST /api2/json/qemu/100/status/start",
-			responses: []response{{596, ""}, {http.StatusInternalServerError, "VM 100 already running\n"}},
-			call: func(ctx context.Context, c *Client) error {
-				return c.StartVM(ctx, 60).Err()
-			},
+			name:         "update that did not run",
+			route:        config,
+			writes:       []sent{{answer: 596}, {runs: true, exit: "OK"}},
+			call:         update,
+			wantRequests: 2,
 		},
 		{
-			name:      "disk resize",
-			route:     "PUT /api2/json/qemu/100/resize",
-			responses: []response{{596, ""}, {http.StatusOK, ""}},
+			name:         "update with no task list",
+			route:        config,
+			writes:       []sent{{answer: 596}, {runs: true, exit: "OK"}},
+			listFails:    true,
+			call:         update,
+			wantErr:      "596",
+			wantRequests: 1,
+		},
+		{
+			name:         "update alongside another",
+			route:        config,
+			writes:       []sent{{runs: true, exit: "OK", answer: 596, alongside: true}},
+			call:         update,
+			wantErr:      "which one it was is unknown",
+			wantRequests: 1,
+		},
+		{
+			// PVE answers the start sent again with a task that finds the VM running
+			name:         "start that ran",
+			route:        start,
+			writes:       []sent{{runs: true, exit: "OK", answer: 596}, {runs: true, exit: "OK"}},
+			call:         startVM,
+			wantRequests: 2,
+		},
+		{
+			name:         "start that did not run",
+			route:        start,
+			writes:       []sent{{answer: 596}, {runs: true, exit: "OK"}},
+			call:         startVM,
+			wantRequests: 2,
+		},
+		{
+			// with no lost answer, a VM found running is not this start's doing
+			name:         "start of a running VM",
+			route:        start,
+			writes:       []sent{{runs: true, exit: "OK"}},
+			running:      true,
+			call:         startVM,
+			wantErr:      "already running",
+			wantRequests: 1,
+		},
+		{
+			// the size is absolute, so a resize that ran can be sent again
+			name:   "resize",
+			route:  resize,
+			writes: []sent{{runs: true, exit: "OK", answer: 596}, {runs: true, exit: "OK"}},
 			call: func(ctx context.Context, c *Client) error {
 				return c.ResizeVMDisk(ctx, &ResizeDiskRequestBody{Disk: "scsi0", Size: *types.DiskSizeFromGigabytes(20)}).Err()
 			},
+			wantRequests: 2,
 		},
 	}
 
@@ -163,50 +370,29 @@ func TestVMWritesThatMayHaveRunAreSentAgain(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			var requests atomic.Int32
+			f := &fakeVMWrites{
+				t:         t,
+				tasks:     map[string]string{},
+				running:   tt.running,
+				writes:    map[string][]sent{tt.route: tt.writes},
+				requests:  map[string]int{},
+				listFails: tt.listFails,
+			}
+			// an update of the VM that finished before
+			f.newTask("qmconfig", "OK")
 
-			mux := http.NewServeMux()
-			mux.HandleFunc(tt.route, func(w http.ResponseWriter, _ *http.Request) {
-				res := tt.responses[min(int(requests.Add(1)), len(tt.responses))-1]
+			c := f.client(t)
 
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(res.code)
+			err := tt.call(t.Context(), c)
 
-				body := map[string]any{"data": upid}
-				if res.code != http.StatusOK {
-					body = map[string]any{"data": nil, "message": res.message}
-				}
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
 
-				assert.NoError(t, json.NewEncoder(w).Encode(body))
-			})
-			mux.HandleFunc("GET /api2/json/nodes/pve/tasks/{upid}/{what}", func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-
-				if r.PathValue("what") == "log" {
-					assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": []any{}}))
-
-					return
-				}
-
-				assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
-					"data": map[string]any{"status": "stopped", "exitstatus": "OK"},
-				}))
-			})
-
-			server := httptest.NewTLSServer(mux)
-			defer server.Close()
-
-			conn, err := api.NewConnection(server.URL, true, "", nil)
-			require.NoError(t, err)
-
-			creds, err := api.NewCredentials("", "", "", "user@pve!token=test", "", "")
-			require.NoError(t, err)
-
-			apiClient, err := api.NewClient(creds, conn)
-			require.NoError(t, err)
-
-			require.NoError(t, tt.call(t.Context(), &Client{Client: apiClient, VMID: 100}))
-			assert.Equal(t, int32(2), requests.Load())
+			assert.Equal(t, tt.wantRequests, f.requests[tt.route])
 		})
 	}
 }

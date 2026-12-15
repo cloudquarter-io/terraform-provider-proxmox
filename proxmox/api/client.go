@@ -301,6 +301,9 @@ func (c *client) DoRequest(
 	// have run on the node, so only its operation knows whether it can be sent again.
 	canSendAgain := method == http.MethodGet || method == http.MethodHead
 
+	// The last proxy answer that no node answered, which a deadline between attempts would otherwise hide.
+	var proxyAnswer error
+
 	//nolint:bodyclose
 	res, err := retry.NewWithData[*http.Response](
 		retry.Context(ctx),
@@ -319,15 +322,21 @@ func (c *client) DoRequest(
 			if isNoAnswerStatus(res.StatusCode) {
 				defer utils.CloseOrLogError(ctx)(res.Body)
 
-				return nil, validateResponseCode(res)
+				proxyAnswer = validateResponseCode(res)
+
+				return nil, proxyAnswer
 			}
 
 			return res, nil
 		},
 	)
 	if err != nil {
+		if proxyAnswer != nil && ctx.Err() != nil && !errors.Is(err, proxyAnswer) {
+			err = errors.Join(err, proxyAnswer)
+		}
+
 		if _, ok := errors.AsType[*HTTPError](err); ok {
-			return err //nolint:wrapcheck // a proxy's answer, as validateResponseCode returns it
+			return err // a proxy's answer as validateResponseCode returns it, with any deadline that cut its retries
 		}
 
 		return fmt.Errorf("failed to perform HTTP %s request (path: %s) - Reason: %w",

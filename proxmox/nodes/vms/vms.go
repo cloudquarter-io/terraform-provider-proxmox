@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	retrylib "github.com/avast/retry-go/v5"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
@@ -470,50 +471,55 @@ func (c *Client) ShutdownVMAsync(ctx context.Context, d *ShutdownRequestBody) (*
 // StartVM starts a virtual machine.
 // The returned TaskResult carries any warnings from the task log, or an error if the dispatch or task fails.
 func (c *Client) StartVM(ctx context.Context, timeoutSec int) tasks.TaskResult {
-	taskID, err := c.StartVMAsync(ctx, timeoutSec)
-	if err != nil {
-		return tasks.TaskFailed(err)
-	}
+	// A start whose answer was lost may have run. PVE checks whether the VM runs inside the start's task, so the
+	// task of a start sent again then fails "already running", which counts as started.
+	op := retry.NewTaskOperation("VM start",
+		retry.WithRetryIf(func(err error) bool {
+			return retry.IsNoWorkerUPID(err) || api.GotNoAnswer(err)
+		}),
+		retry.WithAlreadyDoneTaskCheck(retry.ErrorContains("already running")),
+	)
 
-	if taskID == nil {
-		return tasks.TaskOK()
-	}
-
-	return c.Tasks().WaitForTask(ctx, *taskID, tasks.WithIgnoreStatus(599))
+	return c.Tasks().DoTask(ctx, op,
+		func() (*string, error) { return c.startVM(ctx, timeoutSec) },
+		tasks.WithIgnoreStatus(599),
+	)
 }
 
 // StartVMAsync starts a virtual machine asynchronously.
 // Returns (nil, nil) if the VM is already running.
 func (c *Client) StartVMAsync(ctx context.Context, timeoutSec int) (*string, error) {
+	var taskID *string
+
+	op := retry.NewAPICallOperation("VM start",
+		retry.WithRetryIf(retry.ErrorContains("got no worker upid")),
+	)
+
+	err := op.Do(ctx, func() error {
+		var err error
+
+		taskID, err = c.startVM(ctx, timeoutSec)
+
+		return err
+	})
+
+	return taskID, err
+}
+
+// startVM sends one start request. It returns no task ID when PVE answers that the VM is already running.
+func (c *Client) startVM(ctx context.Context, timeoutSec int) (*string, error) {
 	reqBody := &StartRequestBody{
 		TimeoutSeconds: &timeoutSec,
 	}
 	resBody := &StartResponseBody{}
 
-	op := retry.NewAPICallOperation("VM start",
-		// A start that may have run can be sent again: PVE answers "already running" once it has.
-		retry.WithRetryIf(func(err error) bool {
-			return retry.IsNoWorkerUPID(err) || api.GotNoAnswer(err)
-		}),
-	)
-
-	var alreadyRunning bool
-
-	err := op.Do(ctx, func() error {
-		err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("status/start"), reqBody, resBody)
-		if err != nil && strings.Contains(err.Error(), "already running") {
-			alreadyRunning = true
-			return nil
+	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("status/start"), reqBody, resBody)
+	if err != nil {
+		if strings.Contains(err.Error(), "already running") {
+			return nil, nil //nolint:nilnil // nil taskID means VM is already running, no task to wait for
 		}
 
-		return err
-	})
-	if err != nil {
 		return nil, fmt.Errorf("error starting VM: %w", err)
-	}
-
-	if alreadyRunning {
-		return nil, nil //nolint:nilnil // nil taskID means VM is already running, no task to wait for
 	}
 
 	if resBody.Data == nil {
@@ -560,18 +566,96 @@ type updateAsyncRequestBody struct {
 
 // UpdateVM updates a virtual machine and waits for the update to finish.
 func (c *Client) UpdateVM(ctx context.Context, d *UpdateRequestBody) error {
+	// An update whose answer was lost may have run, and running it twice can allocate a disk twice. PVE runs each
+	// update in a task of its own, so the update's task is looked for among those that started after the ones listed
+	// here, and waited for. The update is sent again only when no new one started. Without the list, a lost answer
+	// fails the update.
+	earlier, listErr := c.configUpdateTasks(ctx)
+
 	// PVE drops the synchronous PUT after 30 seconds while the update carries on. A worker that failed to start
-	// ("got no worker upid") is never run by PVE, so the request can be sent again. An update that may have run can be
-	// sent again too: it sets the same values.
+	// ("got no worker upid") is never run by PVE, so the request can be sent again.
 	op := retry.NewTaskOperation("VM config update",
 		retry.WithRetryIf(func(err error) bool {
-			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout") || api.GotNoAnswer(err)
+			return retry.IsNoWorkerUPID(err) || strings.Contains(err.Error(), "got timeout") ||
+				(listErr == nil && api.GotNoAnswer(err))
 		}),
 	)
 
+	answerLost := false
+
 	return c.Tasks().DoTask(ctx, op,
-		func() (*string, error) { return c.UpdateVMAsync(ctx, d) },
+		func() (*string, error) {
+			if answerLost {
+				started, err := c.configUpdateTaskSince(ctx, earlier)
+				if err != nil {
+					return nil, retrylib.Unrecoverable(err)
+				}
+
+				if started != nil {
+					return started, nil
+				}
+			}
+
+			taskID, err := c.UpdateVMAsync(ctx, d)
+			answerLost = api.GotNoAnswer(err)
+
+			return taskID, err
+		},
 	).Err()
+}
+
+// configUpdateTasks returns the IDs of the VM's config update tasks the node lists.
+func (c *Client) configUpdateTasks(ctx context.Context) (map[string]struct{}, error) {
+	resBody := &struct {
+		Data []struct {
+			UPID string `json:"upid"`
+		} `json:"data"`
+	}{}
+
+	query := &struct {
+		VMID       int    `url:"vmid"`
+		TypeFilter string `url:"typefilter"`
+		Source     string `url:"source"`
+	}{VMID: c.VMID, TypeFilter: "qmconfig", Source: "all"}
+
+	err := c.DoRequest(ctx, http.MethodGet, c.Client.ExpandPath("tasks"), query, resBody)
+	if err != nil {
+		return nil, fmt.Errorf("error listing the VM's config update tasks: %w", err)
+	}
+
+	ids := make(map[string]struct{}, len(resBody.Data))
+	for _, task := range resBody.Data {
+		ids[task.UPID] = struct{}{}
+	}
+
+	return ids, nil
+}
+
+// configUpdateTaskSince returns the VM's one config update task the node lists that is not in earlier, or nil when
+// there is none.
+func (c *Client) configUpdateTaskSince(ctx context.Context, earlier map[string]struct{}) (*string, error) {
+	listed, err := c.configUpdateTasks(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("could not look for the task of a config update whose answer was lost: %w", err)
+	}
+
+	var started []string
+
+	for upid := range listed {
+		if _, ok := earlier[upid]; !ok {
+			started = append(started, upid)
+		}
+	}
+
+	switch len(started) {
+	case 0:
+		return nil, nil //nolint:nilnil // no task: the update did not run
+	case 1:
+		return &started[0], nil
+	default:
+		return nil, fmt.Errorf("the answer to a config update was lost, and %d config updates of the VM started since: "+
+			"which one it was is unknown", len(started))
+	}
 }
 
 // UpdateVMAsync updates a virtual machine asynchronously. It returns no task ID when the update has already finished.

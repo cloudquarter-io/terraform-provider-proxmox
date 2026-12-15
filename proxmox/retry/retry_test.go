@@ -650,3 +650,39 @@ func TestDoTask_BeforeRedispatch(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"dispatch", "before", "dispatch", "before", "dispatch"}, events)
 }
+
+// TestDoTask_AlreadyDoneTaskAfterAnEarlierFailedDispatch checks that a dispatch that failed counts on every later
+// attempt: its effect can show after a retry whose own task met a lock it held.
+func TestDoTask_AlreadyDoneTaskAfterAnEarlierFailedDispatch(t *testing.T) {
+	t.Parallel()
+
+	op := NewTaskOperation("test-op",
+		WithBaseDelay(1*time.Millisecond),
+		WithAlreadyDoneTaskCheck(ErrorContains("already running")),
+	)
+
+	dispatched := 0
+
+	err := op.DoTask(t.Context(),
+		func() (*string, error) {
+			dispatched++
+			if dispatched == 1 {
+				return nil, &api.HTTPError{Code: 596, Message: "Broken pipe"}
+			}
+
+			id := fmt.Sprintf("UPID:test:%d", dispatched)
+
+			return &id, nil
+		},
+		func(_ context.Context, taskID string) error {
+			if taskID == "UPID:test:2" {
+				return errors.New("can't lock file '/var/lock/qemu-server/lock-100.conf' - got timeout")
+			}
+
+			return errors.New("VM 100 already running")
+		},
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, 3, dispatched)
+}

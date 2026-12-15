@@ -60,7 +60,7 @@ func WithRetryIf(fn func(error) bool) Option {
 
 // WithAlreadyDoneCheck sets a predicate that detects when a retry attempt finds
 // evidence that the first attempt already succeeded (e.g. "already exists").
-// Only a retry that follows a failed dispatch counts it as done. Otherwise a matching error is final and not retried.
+// Only a retry after a failed dispatch, the last or an earlier one, counts it as done. Otherwise a matching error is final and not retried.
 func WithAlreadyDoneCheck(fn func(error) bool) Option {
 	return func(o *Operation) { o.isAlreadyDone = fn }
 }
@@ -149,8 +149,8 @@ func NewTaskOperation(name string, opts ...Option) *Operation {
 // according to the operation's retry configuration. Errors from waitFn are
 // unrecoverable to prevent re-dispatch after a wait failure, unless they match
 // the operation's task retry predicate (lock timeouts for task operations).
-// A dispatch error matching isAlreadyDone (if configured) is success only when the previous dispatch failed, and
-// final otherwise. The isTaskDone check likewise only applies to the task of a retry that follows a failed dispatch.
+// A dispatch error matching isAlreadyDone (if configured) is success only when an earlier dispatch failed, and final
+// otherwise. The isTaskDone check likewise only applies to the task of a retry after a failed dispatch.
 func (o *Operation) DoTask(
 	ctx context.Context,
 	dispatchFn func() (*string, error),
@@ -194,6 +194,7 @@ func (o *Operation) DoTask(
 
 	//nolint:wrapcheck // errors from dispatchFn/waitFn pass through intentionally
 	return retrylib.New(retryOpts...).Do(func() error {
+		// A dispatch that failed may have gone through, and its effect can show on any later attempt.
 		afterDispatchError := dispatchFailed
 
 		if dispatched && o.beforeRedispatch != nil {
@@ -204,10 +205,10 @@ func (o *Operation) DoTask(
 
 		taskID, err := dispatchFn()
 
-		dispatchFailed = err != nil
+		dispatchFailed = dispatchFailed || err != nil
 		if err != nil {
 			if o.isAlreadyDone != nil && o.isAlreadyDone(err) {
-				// On a first attempt, or after a dispatch that went through, PVE is refusing the request.
+				// When every earlier dispatch went through, PVE is refusing the request.
 				if !afterDispatchError {
 					return retrylib.Unrecoverable(err)
 				}

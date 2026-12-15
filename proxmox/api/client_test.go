@@ -232,3 +232,35 @@ func TestClientDoRequest_SendsAgainOnlyAReadThatGotNoAnswer(t *testing.T) {
 		})
 	}
 }
+
+// TestClientDoRequest_KeepsTheProxyAnswerTheDeadlineCut checks that a read whose deadline comes while the client
+// waits to send it again still returns what the proxy answered.
+func TestClientDoRequest_KeepsTheProxyAnswerTheDeadlineCut(t *testing.T) {
+	t.Parallel()
+
+	ctx, expire := context.WithCancelCause(t.Context())
+	defer expire(nil)
+
+	c := client{
+		conn: &Connection{
+			endpoint: "http://localhost",
+			httpClient: newTestClient(func(_ *http.Request) *http.Response {
+				expire(context.DeadlineExceeded)
+
+				return &http.Response{
+					Status:     "596 Broken pipe",
+					StatusCode: 596,
+					Body:       io.NopCloser(strings.NewReader("")),
+				}
+			}),
+		},
+		auth: dummyAuthenticator{},
+	}
+
+	err := c.DoRequest(ctx, http.MethodGet, "any", nil, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	httpErr, ok := errors.AsType[*HTTPError](err)
+	require.True(t, ok, "want the proxy's answer, got %v", err)
+	assert.Equal(t, 596, httpErr.Code)
+}
