@@ -2424,6 +2424,20 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 
 	var cloneDiags diag.Diagnostics
 
+	// clonedOn is the node of the VM the clone made, once the resource has its ID. A step that fails from then on
+	// leaves the VM half made: see vmRemoveFailedClone. The step may have failed at the create's deadline, so the
+	// removal is bounded as a destroy is.
+	var clonedOn string
+
+	defer func() {
+		if createDiags.HasError() && d.Id() != "" {
+			removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmDestroyTimeout(d))
+			defer cancel()
+
+			createDiags = vmRemoveFailedClone(removeCtx, client, d, clonedOn, vmID, cloneFoundMade, createDiags)
+		}
+	}()
+
 	if cloneNodeName != "" && cloneNodeName != nodeName {
 		// Check if any used datastores of the source VM are not shared
 		vmConfig, err := client.Node(cloneNodeName).VM(cloneVMID).GetVM(ctx)
@@ -2473,6 +2487,11 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 				return cloneDiags
 			}
 
+			// Until it is migrated, the VM is on the source node.
+			d.SetId(strconv.Itoa(vmID))
+
+			clonedOn = cloneNodeName
+
 			// Wait for the virtual machine to be created and its configuration lock to be released before migrating.
 
 			err = client.Node(cloneNodeName).VM(vmID).WaitForVMConfigUnlock(ctx, true)
@@ -2509,16 +2528,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 
 	d.SetId(strconv.Itoa(vmID))
 
-	// A step below that fails leaves the VM half made: see vmRemoveFailedClone. The step may have failed at the
-	// create's deadline, so the removal is bounded as a destroy is.
-	defer func() {
-		if createDiags.HasError() && d.Id() != "" {
-			removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmDestroyTimeout(d))
-			defer cancel()
-
-			createDiags = vmRemoveFailedClone(removeCtx, client, d, nodeName, vmID, cloneFoundMade, createDiags)
-		}
-	}()
+	clonedOn = nodeName
 
 	vmAPI := client.Node(nodeName).VM(vmID)
 

@@ -88,6 +88,10 @@ type fakePVE struct {
 	destroyGone bool
 	// destroyQuery is the query of VM 100's last destroy.
 	destroyQuery url.Values
+	// migrateFails is the exit status of every migration of VM 100, recorded as "migrate", which leaves the VM on pve.
+	migrateFails string
+	// migrateStalls leaves every migration of VM 100 unanswered until the client gives up on it.
+	migrateStalls bool
 }
 
 func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
@@ -160,6 +164,33 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": nil, "message": f.updateFails}))
+	})
+
+	mux.HandleFunc("POST /api2/json/nodes/pve/qemu/100/migrate", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.removed = append(f.removed, "migrate")
+		f.mu.Unlock()
+
+		if f.migrateStalls {
+			select {
+			case <-r.Context().Done():
+			case <-testEnded:
+			}
+
+			return
+		}
+
+		const migrateUPID = "UPID:pve:00001236:00005678:6B200000:qmigrate:100:root@pam:"
+
+		f.mu.Lock()
+		if f.tasks == nil {
+			f.tasks = map[string]string{}
+		}
+
+		f.tasks[migrateUPID] = f.migrateFails
+		f.mu.Unlock()
+
+		writeData(w, migrateUPID)
 	})
 
 	mux.HandleFunc("GET /api2/json/cluster/resources", func(w http.ResponseWriter, _ *http.Request) {

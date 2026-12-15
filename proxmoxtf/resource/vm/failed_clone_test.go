@@ -200,3 +200,68 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 func isImage(removal string) bool {
 	return strings.HasPrefix(removal, "nfs:")
 }
+
+// TestVMCreateClone_RemovesTheVMWhenItsMigrateFails verifies that a clone made on the source node, to be migrated to
+// the target node as its storage is not shared, is removed from the source node when its migration fails, also at the
+// create's deadline, and leaves no resource ID.
+func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
+	t.Parallel()
+
+	const migrateFails = "migration aborted: refused by the test"
+
+	tests := []struct {
+		name          string
+		migrateStalls bool
+		timeoutClone  int
+		wantFailure   string
+	}{
+		{name: "the migrate fails", wantFailure: migrateFails},
+		{name: "the create's deadline passes", migrateStalls: true, timeoutClone: 5, wantFailure: "context deadline exceeded"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// pve is the source node, where the clone is made; pve2 the target.
+			pve := &fakePVE{
+				source: map[string]any{"scsi0": "nfs:9000/base-9000-disk-0.qcow2"},
+				cloneConfig: map[string]any{
+					"scsi0": freeTestDisk + ",size=10G",
+				},
+				migrateFails:  migrateFails,
+				migrateStalls: tt.migrateStalls,
+				volumes:       map[string]freeTestVolume{},
+			}
+			_, apiClient := pve.serve(t)
+
+			config, err := proxmoxtf.NewProviderConfiguration(apiClient, noSSH{}, "", cluster.IDGeneratorConfig{})
+			require.NoError(t, err)
+
+			raw := map[string]any{
+				mkNodeName: "pve2",
+				mkVMID:     100,
+				mkClone:    []any{map[string]any{mkCloneVMID: 9000, mkCloneNodeName: "pve"}},
+			}
+			if tt.timeoutClone > 0 {
+				raw[mkTimeoutClone] = tt.timeoutClone
+			}
+
+			d := schema.TestResourceDataRaw(t, VM().Schema, raw)
+
+			diags := vmCreate(t.Context(), d, config)
+			require.True(t, diags.HasError(), "the migrate fails")
+			assert.Contains(t, diagsText(diags), tt.wantFailure, "the create's own failure is returned")
+
+			assert.Equal(t, []string{"clone", "migrate", freeTestDisk, "destroy"}, pve.removals())
+
+			pve.mu.Lock()
+			vmExists := pve.config != nil
+			pve.mu.Unlock()
+
+			assert.Empty(t, d.Id(), "the VM is removed, so the resource has no ID")
+			assert.False(t, vmExists, "VM 100 is destroyed on the source node")
+			assert.Empty(t, pve.left(), "no image of VM 100 is left")
+		})
+	}
+}
