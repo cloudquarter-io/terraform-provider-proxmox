@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	retrylib "github.com/avast/retry-go/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -882,4 +883,56 @@ func TestDo_ResendIfNotStarted(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 5, called)
 	})
+}
+
+// TestDoTask_ResendIfNotStartedWithoutADeadlineIsNoFailedDispatch verifies that, under a context without a deadline,
+// a dispatch whose worker did not start is still not taken for one that may have gone through.
+func TestDoTask_ResendIfNotStartedWithoutADeadlineIsNoFailedDispatch(t *testing.T) {
+	t.Parallel()
+
+	op := NewTaskOperation("test-op",
+		WithBaseDelay(time.Millisecond),
+		WithRetryIf(IsTransientAPIError),
+		WithResendIfNotStarted(IsWorkerNotStarted),
+		WithAlreadyDoneCheck(ErrorContains("already exists")),
+	)
+
+	dispatched := 0
+
+	err := op.DoTask(t.Context(),
+		func() (*string, error) {
+			dispatched++
+			if dispatched == 1 {
+				return nil, &api.HTTPError{Code: http.StatusInternalServerError, Message: workerNotStartedAnswers()[1]}
+			}
+
+			return nil, errors.New("unable to create VM 100: config file already exists")
+		},
+		func(_ context.Context, _ string) error { return nil },
+	)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already exists")
+	assert.Equal(t, 2, dispatched)
+}
+
+// TestDo_UnrecoverableIsNotRetried verifies that Do does not call fn again after an unrecoverable error, whatever the
+// operation's retry predicate says.
+func TestDo_UnrecoverableIsNotRetried(t *testing.T) {
+	t.Parallel()
+
+	op := NewAPICallOperation("test-op",
+		WithBaseDelay(time.Millisecond),
+		WithRetryIf(func(error) bool { return true }),
+	)
+
+	called := 0
+
+	err := op.Do(t.Context(), func() error {
+		called++
+		return retrylib.Unrecoverable(errors.New("final"))
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, 1, called)
 }
