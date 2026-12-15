@@ -113,6 +113,8 @@ type fakePVE struct {
 	unanswered, refused string
 	// configStalls leaves VM 100's config read unanswered until the client gives up on it.
 	configStalls bool
+	// inUse makes the check of a held VMID answer in PVE 9.3's wording.
+	inUse bool
 }
 
 // failRead answers the read as unanswered or refused name it, and reports whether it did.
@@ -295,7 +297,11 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 
 		switch {
 		case f.config != nil || (f.heldFrom > 0 && f.checks >= f.heldFrom):
-			refuse("VM " + vmID + " already exists")
+			if f.inUse {
+				refuse("guest ID " + vmID + " is already in use")
+			} else {
+				refuse("VM " + vmID + " already exists")
+			}
 		case f.retired:
 			refuse("guest ID " + vmID + " was used before")
 		default:
@@ -745,7 +751,7 @@ func TestVMFreeLeftoverCloudInit(t *testing.T) {
 // TestVMFreeOrphanImagesBeforeCreate verifies that, while PVE finds the VMID free, its images older than the check are
 // removed before a VM is made on it; that its newer images, those without a creation time, its template's base images
 // and another VM's are kept; and that nothing is removed once PVE finds the VMID held, also by a VM the token cannot
-// see.
+// see. A VMID PVE finds used before is free.
 func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 	t.Parallel()
 
@@ -762,6 +768,8 @@ func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 		name     string
 		config   map[string]any
 		heldFrom int
+		retired  bool
+		inUse    bool
 		volumes  map[string]freeTestVolume
 		wantLeft []string
 	}{
@@ -781,6 +789,17 @@ func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 			wantLeft: []string{baseDisk, cloudInitRaw, cloudInitVMDK, newerDisk, otherCloudInit},
 		},
 		{
+			name:    "the older images of a VMID PVE finds used before",
+			retired: true,
+			volumes: map[string]freeTestVolume{
+				freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600},
+				cloudInitVMDK:     {vmID: 100},
+				newerDisk:         {vmID: 100, ctime: freeTestNow},
+				baseDisk:          {vmID: 100, ctime: freeTestNow - 3600},
+			},
+			wantLeft: []string{baseDisk, cloudInitVMDK, newerDisk},
+		},
+		{
 			name:     "none of a VMID a VM holds",
 			config:   map[string]any{"scsi0": freeTestDisk},
 			volumes:  map[string]freeTestVolume{freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600}},
@@ -789,6 +808,13 @@ func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 		{
 			name:     "none of a VMID a VM the token cannot see holds",
 			heldFrom: 1,
+			volumes:  map[string]freeTestVolume{freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600}},
+			wantLeft: []string{freeTestCloudInit},
+		},
+		{
+			name:     "none of a VMID a VM the token cannot see holds, in PVE 9.3's wording",
+			heldFrom: 1,
+			inUse:    true,
 			volumes:  map[string]freeTestVolume{freeTestCloudInit: {vmID: 100, ctime: freeTestNow - 3600}},
 			wantLeft: []string{freeTestCloudInit},
 		},
@@ -807,7 +833,9 @@ func TestVMFreeOrphanImagesBeforeCreate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			pve := &fakePVE{config: tt.config, heldFrom: tt.heldFrom, volumes: tt.volumes}
+			pve := &fakePVE{
+				config: tt.config, heldFrom: tt.heldFrom, retired: tt.retired, inUse: tt.inUse, volumes: tt.volumes,
+			}
 			client, _ := pve.serve(t)
 
 			diags := vmFreeOrphanImagesBeforeCreate(t.Context(), client, []string{"pve"}, 100, []string{"nfs"})

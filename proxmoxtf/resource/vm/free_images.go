@@ -185,9 +185,9 @@ func vmFreeLeftoverCloudInit(ctx context.Context, vmAPI *vms.Client, vmID int, d
 // vmFreeOrphanImagesBeforeCreate removes, before a VM is cloned or created onto the VMID, the VMID's images
 // ("vm-<vmid>-…") on the datastores while no VM holds the VMID: PVE left them behind when it timed out removing them,
 // after a destroy or a failed clone. The new VM's cloud-init drive cannot be created while its image is there, and
-// any other image would stay beside the new VM, unreferenced, until its destroy. Before each removal, PVE's
-// cluster-wide check must find the VMID free, and the image must be older than the time read before the first check,
-// so an image of a VM made on the VMID is kept, as is one whose storage reports no creation time. PVE owns an image
+// any other image would stay beside the new VM, unreferenced, until its destroy. Before each removal, vmHeldOn must
+// find the VMID free cluster-wide, and the image must be older than the time read before the first check, so an image
+// of a VM made on the VMID is kept, as is one whose storage reports no creation time. PVE owns an image
 // by its name, as its destroy with unreferenced disks does. The nodes are those whose view of the datastores the VM's
 // images are created through, the first one giving the time. When it cannot, the VM is made as before.
 func vmFreeOrphanImagesBeforeCreate(
@@ -224,9 +224,12 @@ func vmFreeOrphanImagesBeforeCreate(
 			return false
 		}
 
-		// Any refusal keeps the images, "was used before" too (PVE 9.3 and later, under unique next-id settings), unlike
-		// vmHeldOn, which reads it as free: on such a cluster the leftovers of a VMID used before are not removed here.
-		if _, err := client.Cluster().GetNextID(ctx, &vmID); err != nil {
+		heldOn, err := vmHeldOn(ctx, client, vmID)
+		if err == nil && heldOn != "" {
+			err = fmt.Errorf("VM %d is on node %s", vmID, heldOn)
+		}
+
+		if err != nil {
 			heldErr = err
 
 			return false
