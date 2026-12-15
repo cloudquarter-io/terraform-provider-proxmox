@@ -60,7 +60,8 @@ func WithRetryIf(fn func(error) bool) Option {
 
 // WithAlreadyDoneCheck sets a predicate that detects when a retry attempt finds
 // evidence that the first attempt already succeeded (e.g. "already exists").
-// Only a retry after a failed dispatch, the last or an earlier one, counts it as done. Otherwise a matching error is final and not retried.
+// Only a retry after a failed dispatch, the last or an earlier one, counts it as done. Otherwise a matching error is
+// final and not retried.
 func WithAlreadyDoneCheck(fn func(error) bool) Option {
 	return func(o *Operation) { o.isAlreadyDone = fn }
 }

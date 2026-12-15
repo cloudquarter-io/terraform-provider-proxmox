@@ -476,11 +476,26 @@ func (c *Client) StartVM(ctx context.Context, timeoutSec int) tasks.TaskResult {
 		retry.WithRetryIf(func(err error) bool {
 			return retry.IsNoWorkerUPID(err) || api.GotNoAnswer(err)
 		}),
-		retry.WithAlreadyDoneTaskCheck(retry.ErrorContains("already running")),
+		retry.WithAlreadyDoneTaskCheck(retry.ErrorContains(fmt.Sprintf("VM %d already running", c.VMID))),
 	)
 
 	return c.Tasks().DoTask(ctx, op,
-		func() (*string, error) { return c.startVM(ctx, timeoutSec) },
+		func() (*string, error) {
+			taskID, alreadyRunning, err := c.startVM(ctx, timeoutSec)
+			if err != nil {
+				return nil, fmt.Errorf("error starting VM: %w", err)
+			}
+
+			if alreadyRunning {
+				return nil, nil
+			}
+
+			if taskID == nil {
+				return nil, api.ErrNoDataObjectInResponse
+			}
+
+			return taskID, nil
+		},
 		tasks.WithIgnoreStatus(599),
 	)
 }
@@ -488,25 +503,39 @@ func (c *Client) StartVM(ctx context.Context, timeoutSec int) tasks.TaskResult {
 // StartVMAsync starts a virtual machine asynchronously.
 // Returns (nil, nil) if the VM is already running.
 func (c *Client) StartVMAsync(ctx context.Context, timeoutSec int) (*string, error) {
-	var taskID *string
-
 	op := retry.NewAPICallOperation("VM start",
 		retry.WithRetryIf(retry.ErrorContains("got no worker upid")),
+	)
+
+	var (
+		taskID         *string
+		alreadyRunning bool
 	)
 
 	err := op.Do(ctx, func() error {
 		var err error
 
-		taskID, err = c.startVM(ctx, timeoutSec)
+		taskID, alreadyRunning, err = c.startVM(ctx, timeoutSec)
 
 		return err
 	})
+	if err != nil {
+		return nil, fmt.Errorf("error starting VM: %w", err)
+	}
 
-	return taskID, err
+	if alreadyRunning {
+		return nil, nil //nolint:nilnil // nil taskID means VM is already running, no task to wait for
+	}
+
+	if taskID == nil {
+		return nil, api.ErrNoDataObjectInResponse
+	}
+
+	return taskID, nil
 }
 
-// startVM sends one start request. It returns no task ID when PVE answers that the VM is already running.
-func (c *Client) startVM(ctx context.Context, timeoutSec int) (*string, error) {
+// startVM sends one start request, and reports whether PVE answered that the VM is already running.
+func (c *Client) startVM(ctx context.Context, timeoutSec int) (*string, bool, error) {
 	reqBody := &StartRequestBody{
 		TimeoutSeconds: &timeoutSec,
 	}
@@ -515,17 +544,13 @@ func (c *Client) startVM(ctx context.Context, timeoutSec int) (*string, error) {
 	err := c.DoRequest(ctx, http.MethodPost, c.ExpandPath("status/start"), reqBody, resBody)
 	if err != nil {
 		if strings.Contains(err.Error(), "already running") {
-			return nil, nil //nolint:nilnil // nil taskID means VM is already running, no task to wait for
+			return nil, true, nil
 		}
 
-		return nil, fmt.Errorf("error starting VM: %w", err)
+		return nil, false, err
 	}
 
-	if resBody.Data == nil {
-		return nil, api.ErrNoDataObjectInResponse
-	}
-
-	return resBody.Data, nil
+	return resBody.Data, false, nil
 }
 
 // StopVM stops a virtual machine.
