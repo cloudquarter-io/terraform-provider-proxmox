@@ -8,6 +8,7 @@ package resource
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/stretchr/testify/assert"
@@ -109,6 +111,8 @@ type fakePVE struct {
 	// unanswered names the read that a proxy in front of PVE answers 503 for, and refused the one PVE refuses with
 	// 403: "config" (VM 100's), "ha", "replication" or "listing" (the nfs datastore's content).
 	unanswered, refused string
+	// configStalls leaves VM 100's config read unanswered until the client gives up on it.
+	configStalls bool
 }
 
 // failRead answers the read as unanswered or refused name it, and reports whether it did.
@@ -160,6 +164,11 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	testEnded := make(chan struct{})
 
 	mux.HandleFunc("GET /api2/json/nodes/{node}/qemu/100/config", func(w http.ResponseWriter, r *http.Request) {
+		if f.configStalls {
+			<-r.Context().Done()
+			return
+		}
+
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
@@ -656,6 +665,22 @@ func TestVMFreeImagesBeforeDestroy_FailsWhenAReadGetsNoAnswer(t *testing.T) {
 			assert.Equal(t, none, pve.left())
 		})
 	}
+}
+
+// TestVMFreeImagesBeforeDestroy_FailsWhenAReadEndsWithItsContext verifies that a read cut off by the end of the
+// context, which is no answer the client recognizes as such, fails the delete too.
+func TestVMFreeImagesBeforeDestroy_FailsWhenAReadEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+
+	pve := &fakePVE{config: freeTestConfig(nil), volumes: freeTestVolumes(), configStalls: true}
+	client, _ := pve.serve(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	diags := vmFreeImagesBeforeDestroy(ctx, client, client.Node("pve").VM(100), 100, false, true)
+	require.True(t, diags.HasError(), "the VM would be destroyed while its images could not go first")
+	assert.Equal(t, []string{freeTestCloudInit, freeTestDisk, freeTestEFIDisk, freeTestLeftover, freeTestOtherVM}, pve.left())
 }
 
 // TestVMFreeImagesBeforeDestroy_LeavesTheImagesToTheDestroyWhenAReadIsRefused verifies that a read PVE refuses leaves
