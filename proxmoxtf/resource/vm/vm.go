@@ -2418,13 +2418,13 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 		return diags
 	}
 
-	var cloneFoundMade, cloneFoundOwn bool
+	var cloneFoundMade bool
 
 	cloneOpts := []retry.Option{beforeRetry(freeOrphans), vmCloneFoundMade(&cloneFoundMade)}
 
 	// ownOn is the clone's option that takes its own VM on node, where the clone puts it: see vmCloneOwnTarget.
 	ownOn := func(node string) []retry.Option {
-		return append(slices.Clone(cloneOpts), vmCloneOwnTarget(ctx, client, node, vmID, description, &cloneFoundOwn))
+		return append(slices.Clone(cloneOpts), vmCloneOwnTarget(ctx, client, node, vmID, description))
 	}
 
 	var cloneDiags diag.Diagnostics
@@ -2439,7 +2439,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 			removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vmDestroyTimeout(d))
 			defer cancel()
 
-			createDiags = vmRemoveFailedClone(removeCtx, client, d, clonedOn, vmID, cloneFoundMade && !cloneFoundOwn, createDiags)
+			createDiags = vmRemoveFailedClone(removeCtx, client, d, clonedOn, vmID, cloneFoundMade, createDiags)
 		}
 	}()
 

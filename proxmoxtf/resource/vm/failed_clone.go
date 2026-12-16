@@ -216,16 +216,16 @@ func vmRemoveCloneFrom(
 }
 
 // vmCloneOwnTarget returns the clone's retry option that takes a VMID PVE refuses as held, on the clone's first
-// dispatch, as the clone's own when the VM on it is on node, has the clone's description and holds no lock, and sets
-// *foundOwn then. With a description that names the resource, such a VM is this resource's clone, finished by a create
-// whose outcome was lost. A VM a task still locks is refused, so a later create takes it once the task is done.
+// dispatch, as the clone's own when the VM on it is on node, has the clone's description and holds no lock. With a
+// description that names the resource, such a VM is this resource's clone, finished by a create whose outcome was
+// lost. A VM a task still locks is refused, so a later create takes it once the task is done. The clone's retry
+// options count a VM taken so as found, not made, so a later step that fails keeps it.
 func vmCloneOwnTarget(
 	ctx context.Context,
 	client proxmox.Client,
 	node string,
 	vmID int,
 	description string,
-	foundOwn *bool,
 ) retry.Option {
 	return retry.WithOwnTargetCheck(func(err error) bool {
 		if !vms.CloneTargetExists(err) {
@@ -250,8 +250,6 @@ func vmCloneOwnTarget(
 
 			return false
 		}
-
-		*foundOwn = true
 
 		return true
 	})

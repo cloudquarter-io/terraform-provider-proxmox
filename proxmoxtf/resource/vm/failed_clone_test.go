@@ -360,6 +360,7 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 		cloneSends  string // the description of the clone
 		viaSource   bool   // the clone is made on node pve, the source, and migrated to pve2
 		vmLock      string // the lock of the VM already on VMID 100
+		vmOn        string // the node of the VM already on VMID 100, pve when empty
 		wantOwn     bool
 		wantFailure string
 	}{
@@ -377,6 +378,13 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 			vmHas:       owner,
 			cloneSends:  owner,
 			vmLock:      "clone",
+			wantFailure: "already exists",
+		},
+		{
+			name:        "the VM with the clone's description is on another node",
+			vmHas:       owner,
+			cloneSends:  owner,
+			vmOn:        "pve2",
 			wantFailure: "already exists",
 		},
 		{name: "the VM has another description", vmHas: "owner=another", cloneSends: owner, wantFailure: "already exists"},
@@ -405,6 +413,7 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 					"ide2":  "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom",
 				},
 				config:      config,
+				node:        tt.vmOn,
 				updateFails: updateFails,
 				volumes: map[string]freeTestVolume{
 					freeTestDisk:      {vmID: 100, ctime: freeTestNow},
@@ -449,18 +458,20 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 			removals := pve.removals()
 			require.NotEmpty(t, removals)
 			assert.Equal(t, "clone", removals[0], "%v", removals)
-			assert.Empty(t, d.Id())
 
 			if tt.wantOwn {
-				// The clone is taken as made, so the create goes on and, when a later step fails, removes the VM as
-				// its own clone.
-				assert.Contains(t, removals, "destroy", "%v", removals)
-				assert.False(t, vmExists, "VM 100 is removed as the clone's own")
+				// The clone takes the VM, so the create goes on to its later steps; one that fails keeps the VM it found,
+				// which the resource's ID tracks.
+				assert.NotContains(t, removals, "destroy", "%v", removals)
+				assert.True(t, vmExists, "VM 100 is kept")
+				assert.Equal(t, "100", d.Id(), "the resource tracks the VM it took")
+				assert.Contains(t, text, "may not be this create's")
 
 				return
 			}
 
 			assert.Equal(t, []string{"clone"}, removals, "the VM on VMID 100 is not this create's: nothing else is changed")
+			assert.Empty(t, d.Id())
 			assert.True(t, vmExists, "VM 100 is kept")
 		})
 	}
