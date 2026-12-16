@@ -224,8 +224,9 @@ func vmFreeOrphanImagesBeforeCreate(
 			return false
 		}
 
-		// Any refusal keeps the images, "was used before" too (PVE 9.3 and later, under unique next-id settings), unlike
-		// vmHeldOn, which reads it as free: on such a cluster the leftovers of a VMID used before are not removed here.
+		// Any refusal keeps the images, "was used before" too, which vmHeldOn reads as free. PVE answers it only under
+		// next-id enforce and unique, and then refuses every create or clone on the VMID, so removing its images lets
+		// no VM be made, and could take disks a destroy kept as unreferenced.
 		if _, err := client.Cluster().GetNextID(ctx, &vmID); err != nil {
 			heldErr = err
 
