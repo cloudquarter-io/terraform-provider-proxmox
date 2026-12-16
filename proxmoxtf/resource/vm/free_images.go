@@ -69,8 +69,10 @@ func vmConfigVolumes(vmConfig *vms.GetResponseData, vmID int) (map[string]bool, 
 // VMID: see vms.Client.FreeImages. It removes what the destroy would: the VM's images on the datastores its config
 // uses, referenced or not. It leaves everything to the destroy, as before, when PVE would refuse to destroy the VM (a
 // protected or locked VM; an HA-managed or replicated one without purge), when a template's images may back other
-// VMs' disks, when unreferenced images are to be kept, and when it cannot tell or is not allowed. It returns an error
-// only when its context ended, which the destroy would then fail on too.
+// VMs' disks, when unreferenced images are to be kept, and when PVE refuses to tell or refuses the removal. It returns
+// an error when its context ended, which the destroy would then fail on too, and when a read it needs gets no answer
+// (api.GotNoAnswer): the delete is then tried again rather than the VM destroyed, as a destroy can leave an image
+// behind when it times out on the storage's lock.
 func vmFreeImagesBeforeDestroy(
 	ctx context.Context,
 	client proxmox.Client,
@@ -87,6 +89,10 @@ func vmFreeImagesBeforeDestroy(
 		fields := map[string]any{"vm_id": vmID, "reason": why}
 		if err != nil {
 			fields["error"] = err.Error()
+		}
+
+		if err != nil && api.GotNoAnswer(err) {
+			return diag.FromErr(fmt.Errorf("the disk images of VM %d cannot go before its destroy: %s: %w", vmID, why, err))
 		}
 
 		tflog.Warn(ctx, "leaving the removal of the VM's disk images to its destroy", fields)

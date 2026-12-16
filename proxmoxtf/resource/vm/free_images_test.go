@@ -106,6 +106,9 @@ type fakePVE struct {
 	hidden bool
 	// retired makes the check of a free VMID answer as PVE does for one a guest held before.
 	retired bool
+	// unanswered names the read that a proxy in front of PVE answers 503 for: "config" (VM 100's), "ha" or
+	// "replication".
+	unanswered string
 }
 
 // vmNode returns the node VM 100 is on.
@@ -145,6 +148,11 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	mux.HandleFunc("GET /api2/json/nodes/{node}/qemu/100/config", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+
+		if f.unanswered == "config" {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
 
 		if f.vmMissing(t, w, r.PathValue("node")) {
 			return
@@ -278,6 +286,11 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	})
 
 	mux.HandleFunc("GET /api2/json/cluster/ha/resources/{id}", func(w http.ResponseWriter, _ *http.Request) {
+		if f.unanswered == "ha" {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
+
 		if !f.haManaged {
 			http.Error(w, "no such resource", http.StatusNotFound)
 			return
@@ -287,6 +300,11 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	})
 
 	mux.HandleFunc("GET /api2/json/cluster/replication", func(w http.ResponseWriter, _ *http.Request) {
+		if f.unanswered == "replication" {
+			http.Error(w, "", http.StatusServiceUnavailable)
+			return
+		}
+
 		data := []map[string]any{{"id": "101-0", "guest": 101, "target": "pve2", "type": "local", "jobnum": 0}}
 		if f.replicated {
 			data = append(data, map[string]any{"id": "100-0", "guest": 100, "target": "pve2", "type": "local", "jobnum": 0})
@@ -598,6 +616,28 @@ func TestVMFreeImagesBeforeDestroy(t *testing.T) {
 
 			assert.Equal(t, tt.wantLeft, pve.left())
 			assert.Zero(t, pve.isoListings, "a CD-ROM's datastore holds no image of the VM")
+		})
+	}
+}
+
+// TestVMFreeImagesBeforeDestroy_FailsWhenAReadGetsNoAnswer verifies that a read the removal needs that gets no answer
+// fails the delete, which is then tried again, and neither removes an image nor leaves them to the destroy.
+func TestVMFreeImagesBeforeDestroy_FailsWhenAReadGetsNoAnswer(t *testing.T) {
+	t.Parallel()
+
+	none := []string{freeTestCloudInit, freeTestDisk, freeTestEFIDisk, freeTestLeftover, freeTestOtherVM}
+
+	for _, read := range []string{"config", "ha", "replication"} {
+		t.Run(read, func(t *testing.T) {
+			t.Parallel()
+
+			pve := &fakePVE{config: freeTestConfig(nil), volumes: freeTestVolumes(), unanswered: read}
+			client, _ := pve.serve(t)
+
+			diags := vmFreeImagesBeforeDestroy(t.Context(), client, client.Node("pve").VM(100), 100, false, true)
+			require.True(t, diags.HasError(), "the VM would be destroyed while its images could not go first")
+
+			assert.Equal(t, none, pve.left())
 		})
 	}
 }
