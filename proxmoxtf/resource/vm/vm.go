@@ -2422,6 +2422,11 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 
 	cloneOpts := []retry.Option{beforeRetry(freeOrphans), vmCloneFoundMade(&cloneFoundMade)}
 
+	// ownOn is the clone's option that takes its own VM on node, where the clone puts it: see vmCloneOwnTarget.
+	ownOn := func(node string) []retry.Option {
+		return append(slices.Clone(cloneOpts), vmCloneOwnTarget(ctx, client, node, vmID, description))
+	}
+
 	var cloneDiags diag.Diagnostics
 
 	// clonedOn is the node of the VM the clone made, once the resource has its ID. A step that fails from then on
@@ -2467,7 +2472,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 			//  on a different node is currently not supported by proxmox.
 			cloneBody.TargetNodeName = &nodeName
 
-			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, cloneOpts...)
+			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, ownOn(nodeName)...)
 
 			cloneDiags = sdkresource.TaskResultDiags(cloneResult, "VM clone")
 			if cloneDiags.HasError() {
@@ -2480,7 +2485,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 			//  https://forum.proxmox.com/threads/500-cant-clone-to-non-shared-storage-local.49078/#post-229727
 
 			// Temporarily clone to local node
-			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, cloneOpts...)
+			cloneResult := client.Node(cloneNodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, ownOn(cloneNodeName)...)
 
 			cloneDiags = sdkresource.TaskResultDiags(cloneResult, "VM clone")
 			if cloneDiags.HasError() {
@@ -2518,7 +2523,7 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 			}
 		}
 	} else {
-		cloneResult := client.Node(nodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, cloneOpts...)
+		cloneResult := client.Node(nodeName).VM(cloneVMID).CloneVM(ctx, cloneRetries, cloneBody, ownOn(nodeName)...)
 
 		cloneDiags = sdkresource.TaskResultDiags(cloneResult, "VM clone")
 		if cloneDiags.HasError() {

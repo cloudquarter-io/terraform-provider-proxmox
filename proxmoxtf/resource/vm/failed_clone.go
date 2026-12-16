@@ -83,7 +83,7 @@ func vmRemoveClone(
 	foundMade bool,
 ) diag.Diagnostics {
 	if foundMade {
-		return diag.Errorf("a retry of the clone found VM %d already made, so the VM may not be this create's", vmID)
+		return diag.Errorf("the clone found VM %d already made rather than making it, so it keeps the VM", vmID)
 	}
 
 	// PVE stops an HA-managed VM through its HA resource, and destroys it only together with that resource.
@@ -213,4 +213,44 @@ func vmRemoveCloneFrom(
 	}
 
 	return append(diags, sdkresource.TaskResultDiags(deleteResult, "VM delete")...)
+}
+
+// vmCloneOwnTarget returns the clone's retry option that takes a VMID PVE refuses as held, on the clone's first
+// dispatch, as the clone's own when the VM on it is on node, has the clone's description and holds no lock. With a
+// description that names the resource, such a VM is this resource's clone, finished by a create whose outcome was
+// lost. A VM a task still locks is refused, so a later create takes it once the task is done. The clone's retry
+// options count a VM taken so as found, not made, so a later step that fails keeps it.
+func vmCloneOwnTarget(
+	ctx context.Context,
+	client proxmox.Client,
+	node string,
+	vmID int,
+	description string,
+) retry.Option {
+	return retry.WithOwnTargetCheck(func(err error) bool {
+		if !vms.CloneTargetExists(err) {
+			return false
+		}
+
+		vmConfig, getErr := client.Node(node).VM(vmID).GetVM(ctx)
+
+		var refused string
+
+		switch {
+		case getErr != nil:
+			refused = "it cannot be read on node " + node + ": " + getErr.Error()
+		case vmConfig.Description == nil || *vmConfig.Description != description:
+			refused = "its description is not the clone's"
+		case vmConfig.Lock != nil && *vmConfig.Lock != "":
+			refused = "it is locked (" + *vmConfig.Lock + ")"
+		}
+
+		if refused != "" {
+			tflog.Warn(ctx, "the VM on the clone's VMID is not taken as the clone's own: "+refused, map[string]any{"vm_id": vmID})
+
+			return false
+		}
+
+		return true
+	})
 }

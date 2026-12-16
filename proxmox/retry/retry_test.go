@@ -164,6 +164,42 @@ func TestDoTask_AlreadyDoneIgnoredOnFirstAttempt(t *testing.T) {
 	assert.Contains(t, err.Error(), "already exists")
 }
 
+func TestDoTask_OwnTargetOnFirstAttempt(t *testing.T) {
+	t.Parallel()
+
+	for _, own := range []bool{true, false} {
+		op := NewTaskOperation("test-op",
+			WithBaseDelay(1*time.Millisecond),
+			WithRetryIf(IsTransientAPIError),
+			WithAlreadyDoneCheck(ErrorContains("already exists")),
+			WithOwnTargetCheck(func(error) bool { return own }),
+		)
+
+		dispatched := 0
+
+		err := op.DoTask(t.Context(),
+			func() (*string, error) {
+				dispatched++
+
+				return nil, fmt.Errorf("VM 100 already exists")
+			},
+			func(_ context.Context, _ string) error {
+				t.Fatal("waitFn should not be called when the target is held")
+
+				return nil
+			},
+		)
+
+		assert.Equal(t, 1, dispatched, "own=%t", own)
+
+		if own {
+			require.NoError(t, err, "a target held by the operation's own is done")
+		} else {
+			require.Error(t, err, "a target held by another is final")
+		}
+	}
+}
+
 func TestDoTask_AlreadyDoneTakenIDNotRetried(t *testing.T) {
 	t.Parallel()
 

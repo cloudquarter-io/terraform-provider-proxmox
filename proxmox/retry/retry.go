@@ -25,6 +25,7 @@ type Operation struct {
 	lastErrorOnly  bool
 	useBackoff     bool
 	isAlreadyDone  func(error) bool
+	isOwnTarget    func(error) bool
 	isTaskDone     func(error) bool
 	retryTaskIf    func(error) bool
 	untilSucceeded bool
@@ -67,6 +68,13 @@ func WithRetryIf(fn func(error) bool) Option {
 // final and not retried.
 func WithAlreadyDoneCheck(fn func(error) bool) Option {
 	return func(o *Operation) { o.isAlreadyDone = fn }
+}
+
+// WithOwnTargetCheck sets a predicate for an error isAlreadyDone matches on a dispatch that no failed dispatch came
+// before: it reports whether what holds the target is the operation's own, left by an earlier run whose outcome was
+// lost. DoTask then counts the operation as done; otherwise such an error is final.
+func WithOwnTargetCheck(fn func(error) bool) Option {
+	return func(o *Operation) { o.isOwnTarget = fn }
 }
 
 // WithAlreadyDoneTaskCheck sets a predicate that detects when a retry's task failed because
@@ -174,8 +182,8 @@ func NewTaskOperation(name string, opts ...Option) *Operation {
 // according to the operation's retry configuration. Errors from waitFn are
 // unrecoverable to prevent re-dispatch after a wait failure, unless they match
 // the operation's task retry predicate (lock timeouts for task operations).
-// A dispatch error matching isAlreadyDone (if configured) is success only when an earlier dispatch failed, and final
-// otherwise. The isTaskDone check likewise only applies to the task of a retry after a failed dispatch.
+// A dispatch error matching isAlreadyDone (if configured) is success when an earlier dispatch failed or isOwnTarget
+// matches it, and final otherwise. The isTaskDone check likewise only applies to the task of a retry after a failed dispatch.
 func (o *Operation) DoTask(
 	ctx context.Context,
 	dispatchFn func() (*string, error),
@@ -235,6 +243,10 @@ func (o *Operation) DoTask(
 			if o.isAlreadyDone != nil && o.isAlreadyDone(err) {
 				// When every earlier dispatch went through, PVE is refusing the request.
 				if !afterDispatchError {
+					if o.isOwnTarget != nil && o.isOwnTarget(err) {
+						return nil
+					}
+
 					return retrylib.Unrecoverable(err)
 				}
 
