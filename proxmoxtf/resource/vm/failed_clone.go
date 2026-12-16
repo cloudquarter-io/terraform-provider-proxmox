@@ -214,3 +214,31 @@ func vmRemoveCloneFrom(
 
 	return append(diags, sdkresource.TaskResultDiags(deleteResult, "VM delete")...)
 }
+
+// vmCloneOwnTarget returns the clone's retry option that takes a VMID PVE refuses as held, on the clone's first
+// dispatch, as the clone's own when the VM on it is on node and has the clone's description, and sets *foundOwn then.
+// PVE stores the description with the VM's config when it starts a clone, so with a description that names the
+// resource, such a VM is this resource's clone from a create whose outcome was lost.
+func vmCloneOwnTarget(
+	ctx context.Context,
+	client proxmox.Client,
+	node string,
+	vmID int,
+	description string,
+	foundOwn *bool,
+) retry.Option {
+	return retry.WithOwnTargetCheck(func(err error) bool {
+		if !vms.CloneTargetExists(err) {
+			return false
+		}
+
+		vmConfig, getErr := client.Node(node).VM(vmID).GetVM(ctx)
+		if getErr != nil || vmConfig.Description == nil || *vmConfig.Description != description {
+			return false
+		}
+
+		*foundOwn = true
+
+		return true
+	})
+}

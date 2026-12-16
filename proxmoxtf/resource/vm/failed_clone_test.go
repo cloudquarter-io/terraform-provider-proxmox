@@ -344,3 +344,112 @@ func TestVMCreateClone_RemovesTheVMWhenItsMigrateFails(t *testing.T) {
 		})
 	}
 }
+
+func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
+	t.Parallel()
+
+	const (
+		updateFails  = "cfs-lock 'storage-nfs' error: got lock request timeout"
+		owner        = "owner=4f1c2b7e-0d55-4c55-9a43-2f7b0e3c6a10"
+		migrateFails = "migration aborted: refused by the test"
+	)
+
+	tests := []struct {
+		name        string
+		vmHas       string // the description of the VM already on VMID 100
+		cloneSends  string // the description of the clone
+		viaSource   bool   // the clone is made on node pve, the source, and migrated to pve2
+		wantOwn     bool
+		wantFailure string
+	}{
+		{name: "the VM has the clone's description", vmHas: owner, cloneSends: owner, wantOwn: true, wantFailure: updateFails},
+		{
+			name:        "the clone made on the source node has the clone's description",
+			vmHas:       owner,
+			cloneSends:  owner,
+			viaSource:   true,
+			wantOwn:     true,
+			wantFailure: migrateFails,
+		},
+		{name: "the VM has another description", vmHas: "owner=another", cloneSends: owner, wantFailure: "already exists"},
+		{name: "the clone has no description", wantFailure: "already exists"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			config := map[string]any{
+				"scsi0": freeTestDisk + ",size=10G",
+				"ide2":  freeTestCloudInit + ",media=cdrom",
+			}
+			if tt.vmHas != "" {
+				config["description"] = tt.vmHas
+			}
+
+			pve := &fakePVE{
+				source: map[string]any{
+					"scsi0": "nfs:9000/base-9000-disk-0.qcow2",
+					"ide2":  "nfs:9000/vm-9000-cloudinit.qcow2,media=cdrom",
+				},
+				config:      config,
+				updateFails: updateFails,
+				volumes: map[string]freeTestVolume{
+					freeTestDisk:      {vmID: 100, ctime: freeTestNow},
+					freeTestCloudInit: {vmID: 100, ctime: freeTestNow},
+				},
+			}
+			if tt.viaSource {
+				pve.migrateFails = migrateFails
+			}
+
+			_, apiClient := pve.serve(t)
+
+			providerConfig, err := proxmoxtf.NewProviderConfiguration(apiClient, noSSH{}, "", cluster.IDGeneratorConfig{})
+			require.NoError(t, err)
+
+			raw := map[string]any{
+				mkNodeName: "pve",
+				mkVMID:     100,
+				mkClone:    []any{map[string]any{mkCloneVMID: 9000, mkCloneRetries: 2}},
+			}
+			if tt.cloneSends != "" {
+				raw[mkDescription] = tt.cloneSends
+			}
+
+			if tt.viaSource {
+				raw[mkNodeName] = "pve2"
+				raw[mkClone] = []any{map[string]any{mkCloneVMID: 9000, mkCloneNodeName: "pve"}}
+			}
+
+			d := schema.TestResourceDataRaw(t, VM().Schema, raw)
+
+			diags := vmCreate(t.Context(), d, providerConfig)
+			require.True(t, diags.HasError())
+
+			text := diagsText(diags)
+			assert.Contains(t, text, tt.wantFailure)
+
+			pve.mu.Lock()
+			vmExists := pve.config != nil
+			pve.mu.Unlock()
+
+			removals := pve.removals()
+			require.NotEmpty(t, removals)
+			assert.Equal(t, "clone", removals[0], "%v", removals)
+			assert.Empty(t, d.Id())
+
+			if tt.wantOwn {
+				// The clone is taken as made, so the create goes on and, when a later step fails, removes the VM as
+				// its own clone.
+				assert.Contains(t, removals, "destroy", "%v", removals)
+				assert.False(t, vmExists, "VM 100 is removed as the clone's own")
+
+				return
+			}
+
+			assert.Equal(t, []string{"clone"}, removals, "the VM on VMID 100 is not this create's: nothing else is changed")
+			assert.True(t, vmExists, "VM 100 is kept")
+		})
+	}
+}
