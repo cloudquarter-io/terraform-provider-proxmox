@@ -69,7 +69,7 @@ func TestVMCreateClone_RemovesTheVMWhenALaterStepFails(t *testing.T) {
 			cloneLost: true,
 			// the retry of the clone, which PVE refuses as VM 100 exists
 			wantRemoved: []string{"clone"},
-			wantKept:    "may not be this create's",
+			wantKept:    "found VM 100 already made rather than making it",
 		},
 		{
 			name:      "an HA resource references the VM",
@@ -465,7 +465,7 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 				assert.NotContains(t, removals, "destroy", "%v", removals)
 				assert.True(t, vmExists, "VM 100 is kept")
 				assert.Equal(t, "100", d.Id(), "the resource tracks the VM it took")
-				assert.Contains(t, text, "may not be this create's")
+				assert.Contains(t, text, "found VM 100 already made rather than making it")
 
 				return
 			}

@@ -83,7 +83,7 @@ func vmRemoveClone(
 	foundMade bool,
 ) diag.Diagnostics {
 	if foundMade {
-		return diag.Errorf("a retry of the clone found VM %d already made, so the VM may not be this create's", vmID)
+		return diag.Errorf("the clone found VM %d already made rather than making it, so it keeps the VM", vmID)
 	}
 
 	// PVE stops an HA-managed VM through its HA resource, and destroys it only together with that resource.
