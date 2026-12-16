@@ -228,29 +228,56 @@ func vmCloneOwnTarget(
 	description string,
 ) retry.Option {
 	return retry.WithOwnTargetCheck(func(err error) bool {
-		if !vms.CloneTargetExists(err) {
+		return vms.CloneTargetExists(err) && vmCloneIsOwn(ctx, client, node, vmID, description)
+	})
+}
+
+// vmCloneOwnTaskTarget returns the clone's retry option that takes, as vmCloneOwnTarget does, a VMID that the clone's
+// task finds held. PVE starts a clone whose VMID a VM holds on another node than the one the clone runs on, and refuses
+// it only inside the task; a clone run on the source node and moved to the target node leaves its VM there. It sets
+// *foundMade when it takes the VM, so that a later step that fails keeps it.
+func vmCloneOwnTaskTarget(
+	ctx context.Context,
+	client proxmox.Client,
+	node string,
+	vmID int,
+	description string,
+	foundMade *bool,
+) retry.Option {
+	held := vms.CloneTaskTargetExists(vmID)
+
+	return retry.WithOwnTargetTaskCheck(func(err error) bool {
+		if !held(err) || !vmCloneIsOwn(ctx, client, node, vmID, description) {
 			return false
 		}
 
-		vmConfig, getErr := client.Node(node).VM(vmID).GetVM(ctx)
-
-		var refused string
-
-		switch {
-		case getErr != nil:
-			refused = "it cannot be read on node " + node + ": " + getErr.Error()
-		case vmConfig.Description == nil || *vmConfig.Description != description:
-			refused = "its description is not the clone's"
-		case vmConfig.Lock != nil && *vmConfig.Lock != "":
-			refused = "it is locked (" + *vmConfig.Lock + ")"
-		}
-
-		if refused != "" {
-			tflog.Warn(ctx, "the VM on the clone's VMID is not taken as the clone's own: "+refused, map[string]any{"vm_id": vmID})
-
-			return false
-		}
+		*foundMade = true
 
 		return true
 	})
+}
+
+// vmCloneIsOwn reports whether the VM on vmID is the clone's own: on node, with the clone's description, holding no
+// lock. It logs why when it is not.
+func vmCloneIsOwn(ctx context.Context, client proxmox.Client, node string, vmID int, description string) bool {
+	vmConfig, getErr := client.Node(node).VM(vmID).GetVM(ctx)
+
+	var refused string
+
+	switch {
+	case getErr != nil:
+		refused = "it cannot be read on node " + node + ": " + getErr.Error()
+	case vmConfig.Description == nil || *vmConfig.Description != description:
+		refused = "its description is not the clone's"
+	case vmConfig.Lock != nil && *vmConfig.Lock != "":
+		refused = "it is locked (" + *vmConfig.Lock + ")"
+	}
+
+	if refused != "" {
+		tflog.Warn(ctx, "the VM on the clone's VMID is not taken as the clone's own: "+refused, map[string]any{"vm_id": vmID})
+
+		return false
+	}
+
+	return true
 }

@@ -26,6 +26,7 @@ type Operation struct {
 	useBackoff     bool
 	isAlreadyDone  func(error) bool
 	isOwnTarget    func(error) bool
+	isOwnTaskHeld  func(error) bool
 	isTaskDone     func(error) bool
 	retryTaskIf    func(error) bool
 	untilSucceeded bool
@@ -75,6 +76,13 @@ func WithAlreadyDoneCheck(fn func(error) bool) Option {
 // lost. DoTask then counts the operation as done; otherwise such an error is final.
 func WithOwnTargetCheck(fn func(error) bool) Option {
 	return func(o *Operation) { o.isOwnTarget = fn }
+}
+
+// WithOwnTargetTaskCheck sets a predicate for a task that failed: it reports whether the task failed because its target
+// is held, and what holds it is the operation's own, for APIs that find the target held only inside the task. DoTask
+// then counts the operation as done, on any attempt.
+func WithOwnTargetTaskCheck(fn func(error) bool) Option {
+	return func(o *Operation) { o.isOwnTaskHeld = fn }
 }
 
 // WithAlreadyDoneTaskCheck sets a predicate that detects when a retry's task failed because
@@ -263,6 +271,10 @@ func (o *Operation) DoTask(
 		}
 
 		if err := waitFn(ctx, *taskID); err != nil {
+			if o.isOwnTaskHeld != nil && o.isOwnTaskHeld(err) {
+				return nil
+			}
+
 			if afterDispatchError && o.isTaskDone != nil && o.isTaskDone(err) {
 				return nil
 			}

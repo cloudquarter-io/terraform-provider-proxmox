@@ -2422,9 +2422,12 @@ func vmCreateClone(ctx context.Context, d *schema.ResourceData, m any) (createDi
 
 	cloneOpts := []retry.Option{beforeRetry(freeOrphans), vmCloneFoundMade(&cloneFoundMade)}
 
-	// ownOn is the clone's option that takes its own VM on node, where the clone puts it: see vmCloneOwnTarget.
+	// ownOn is the clone's options that take its own VM on node, where the clone puts it, whether PVE refuses the clone
+	// or its task: see vmCloneOwnTarget and vmCloneOwnTaskTarget.
 	ownOn := func(node string) []retry.Option {
-		return append(slices.Clone(cloneOpts), vmCloneOwnTarget(ctx, client, node, vmID, description))
+		return append(slices.Clone(cloneOpts),
+			vmCloneOwnTarget(ctx, client, node, vmID, description),
+			vmCloneOwnTaskTarget(ctx, client, node, vmID, description, &cloneFoundMade))
 	}
 
 	var cloneDiags diag.Diagnostics

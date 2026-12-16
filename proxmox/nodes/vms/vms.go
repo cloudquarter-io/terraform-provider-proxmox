@@ -54,6 +54,16 @@ func CloneTargetExists(err error) bool {
 	return retry.ErrorContains("already exists")(err)
 }
 
+// CloneTaskTargetExists returns a predicate that reports whether a clone's task failed because the config of its
+// target VMID vmID exists. PVE's clone checks only the local node for that config before it starts the task, so a
+// clone onto a VMID that a VM on another node of the cluster holds fails inside the task, where the write of the new
+// VM's config is refused.
+func CloneTaskTargetExists(vmID int) func(error) bool {
+	held := fmt.Sprintf("/qemu-server/%d.conf' failed: File exists", vmID)
+
+	return retry.ErrorContains(held)
+}
+
 // CloneVMAsync clones a virtual machine asynchronously.
 func (c *Client) CloneVMAsync(ctx context.Context, d *CloneRequestBody) (*string, error) {
 	resBody := &CloneResponseBody{}

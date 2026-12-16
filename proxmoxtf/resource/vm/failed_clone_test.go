@@ -359,6 +359,7 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 		vmHas       string // the description of the VM already on VMID 100
 		cloneSends  string // the description of the clone
 		viaSource   bool   // the clone is made on node pve, the source, and migrated to pve2
+		toTarget    bool   // the clone runs on node pve, the source, and puts the VM on pve2, the target
 		vmLock      string // the lock of the VM already on VMID 100
 		vmOn        string // the node of the VM already on VMID 100, pve when empty
 		wantOwn     bool
@@ -385,7 +386,33 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 			vmHas:       owner,
 			cloneSends:  owner,
 			vmOn:        "pve2",
-			wantFailure: "already exists",
+			wantFailure: "File exists",
+		},
+		{
+			// PVE starts the clone, as the VM is not on pve, and its task fails on the VMID.
+			name:       "the clone's task finds the VM with the clone's description on the target node",
+			vmHas:      owner,
+			cloneSends: owner,
+			toTarget:   true,
+			vmOn:       "pve2",
+			wantOwn:    true,
+		},
+		{
+			name:        "the clone's task finds a VM with another description on the target node",
+			vmHas:       "owner=another",
+			cloneSends:  owner,
+			toTarget:    true,
+			vmOn:        "pve2",
+			wantFailure: "File exists",
+		},
+		{
+			name:        "the clone's task finds the VM with the clone's description locked on the target node",
+			vmHas:       owner,
+			cloneSends:  owner,
+			toTarget:    true,
+			vmOn:        "pve2",
+			vmLock:      "clone",
+			wantFailure: "File exists",
 		},
 		{name: "the VM has another description", vmHas: "owner=another", cloneSends: owner, wantFailure: "already exists"},
 		{name: "the clone has no description", wantFailure: "already exists"},
@@ -424,6 +451,10 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 				pve.migrateFails = migrateFails
 			}
 
+			if tt.toTarget {
+				pve.nfsShared = true
+			}
+
 			_, apiClient := pve.serve(t)
 
 			providerConfig, err := proxmoxtf.NewProviderConfiguration(apiClient, noSSH{}, "", cluster.IDGeneratorConfig{})
@@ -441,6 +472,11 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 			if tt.viaSource {
 				raw[mkNodeName] = "pve2"
 				raw[mkClone] = []any{map[string]any{mkCloneVMID: 9000, mkCloneNodeName: "pve"}}
+			}
+
+			if tt.toTarget {
+				raw[mkNodeName] = "pve2"
+				raw[mkClone] = []any{map[string]any{mkCloneVMID: 9000, mkCloneNodeName: "pve", mkCloneRetries: 2}}
 			}
 
 			d := schema.TestResourceDataRaw(t, VM().Schema, raw)

@@ -398,6 +398,24 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 			f.removed = append(f.removed, made)
 			f.made++
 
+			// PVE's clone checks the local node for the new VM's config before it starts the task. A VM on another node
+			// holds the VMID too: the task then fails when it writes the config.
+			if made == "clone" && f.config != nil && f.vmNode() != r.PathValue("node") {
+				node := r.PathValue("node")
+				upid := fmt.Sprintf("UPID:%s:%08X:00000000:6B200000:qmclone:9000:root@pam:", node, f.made)
+
+				if f.tasks == nil {
+					f.tasks = map[string]string{}
+				}
+
+				f.tasks[upid] = "close (rename) atomic file '/etc/pve/nodes/" + node +
+					"/qemu-server/100.conf' failed: File exists"
+
+				writeData(w, upid)
+
+				return
+			}
+
 			if made == "clone" && f.config != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
