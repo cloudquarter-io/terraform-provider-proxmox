@@ -359,6 +359,7 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 		vmHas       string // the description of the VM already on VMID 100
 		cloneSends  string // the description of the clone
 		viaSource   bool   // the clone is made on node pve, the source, and migrated to pve2
+		vmLock      string // the lock of the VM already on VMID 100
 		wantOwn     bool
 		wantFailure string
 	}{
@@ -370,6 +371,13 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 			viaSource:   true,
 			wantOwn:     true,
 			wantFailure: migrateFails,
+		},
+		{
+			name:        "a task still locks the VM with the clone's description",
+			vmHas:       owner,
+			cloneSends:  owner,
+			vmLock:      "clone",
+			wantFailure: "already exists",
 		},
 		{name: "the VM has another description", vmHas: "owner=another", cloneSends: owner, wantFailure: "already exists"},
 		{name: "the clone has no description", wantFailure: "already exists"},
@@ -385,6 +393,10 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 			}
 			if tt.vmHas != "" {
 				config["description"] = tt.vmHas
+			}
+
+			if tt.vmLock != "" {
+				config["lock"] = tt.vmLock
 			}
 
 			pve := &fakePVE{

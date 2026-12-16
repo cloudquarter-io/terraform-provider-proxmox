@@ -216,9 +216,9 @@ func vmRemoveCloneFrom(
 }
 
 // vmCloneOwnTarget returns the clone's retry option that takes a VMID PVE refuses as held, on the clone's first
-// dispatch, as the clone's own when the VM on it is on node and has the clone's description, and sets *foundOwn then.
-// PVE stores the description with the VM's config when it starts a clone, so with a description that names the
-// resource, such a VM is this resource's clone from a create whose outcome was lost.
+// dispatch, as the clone's own when the VM on it is on node, has the clone's description and holds no lock, and sets
+// *foundOwn then. With a description that names the resource, such a VM is this resource's clone, finished by a create
+// whose outcome was lost. A VM a task still locks is refused, so a later create takes it once the task is done.
 func vmCloneOwnTarget(
 	ctx context.Context,
 	client proxmox.Client,
@@ -233,7 +233,21 @@ func vmCloneOwnTarget(
 		}
 
 		vmConfig, getErr := client.Node(node).VM(vmID).GetVM(ctx)
-		if getErr != nil || vmConfig.Description == nil || *vmConfig.Description != description {
+
+		var refused string
+
+		switch {
+		case getErr != nil:
+			refused = "it cannot be read on node " + node + ": " + getErr.Error()
+		case vmConfig.Description == nil || *vmConfig.Description != description:
+			refused = "its description is not the clone's"
+		case vmConfig.Lock != nil && *vmConfig.Lock != "":
+			refused = "it is locked (" + *vmConfig.Lock + ")"
+		}
+
+		if refused != "" {
+			tflog.Warn(ctx, "the VM on the clone's VMID is not taken as the clone's own: "+refused, map[string]any{"vm_id": vmID})
+
 			return false
 		}
 
