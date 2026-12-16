@@ -106,9 +106,23 @@ type fakePVE struct {
 	hidden bool
 	// retired makes the check of a free VMID answer as PVE does for one a guest held before.
 	retired bool
-	// unanswered names the read that a proxy in front of PVE answers 503 for: "config" (VM 100's), "ha" or
-	// "replication".
-	unanswered string
+	// unanswered names the read that a proxy in front of PVE answers 503 for, and refused the one PVE refuses with
+	// 403: "config" (VM 100's), "ha", "replication" or "listing" (the nfs datastore's content).
+	unanswered, refused string
+}
+
+// failRead answers the read as unanswered or refused name it, and reports whether it did.
+func (f *fakePVE) failRead(w http.ResponseWriter, read string) bool {
+	switch read {
+	case f.unanswered:
+		http.Error(w, "", http.StatusServiceUnavailable)
+	case f.refused:
+		http.Error(w, "permission check failed", http.StatusForbidden)
+	default:
+		return false
+	}
+
+	return true
 }
 
 // vmNode returns the node VM 100 is on.
@@ -149,8 +163,7 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 
-		if f.unanswered == "config" {
-			http.Error(w, "", http.StatusServiceUnavailable)
+		if f.failRead(w, "config") {
 			return
 		}
 
@@ -286,8 +299,7 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	})
 
 	mux.HandleFunc("GET /api2/json/cluster/ha/resources/{id}", func(w http.ResponseWriter, _ *http.Request) {
-		if f.unanswered == "ha" {
-			http.Error(w, "", http.StatusServiceUnavailable)
+		if f.failRead(w, "ha") {
 			return
 		}
 
@@ -300,8 +312,7 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	})
 
 	mux.HandleFunc("GET /api2/json/cluster/replication", func(w http.ResponseWriter, _ *http.Request) {
-		if f.unanswered == "replication" {
-			http.Error(w, "", http.StatusServiceUnavailable)
+		if f.failRead(w, "replication") {
 			return
 		}
 
@@ -328,6 +339,10 @@ func (f *fakePVE) serve(t *testing.T) (proxmox.Client, api.Client) {
 	mux.HandleFunc("GET /api2/json/nodes/{node}/storage/nfs/content", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+
+		if f.failRead(w, "listing") {
+			return
+		}
 
 		data := make([]map[string]any, 0, len(f.volumes))
 
@@ -627,15 +642,38 @@ func TestVMFreeImagesBeforeDestroy_FailsWhenAReadGetsNoAnswer(t *testing.T) {
 
 	none := []string{freeTestCloudInit, freeTestDisk, freeTestEFIDisk, freeTestLeftover, freeTestOtherVM}
 
-	for _, read := range []string{"config", "ha", "replication"} {
+	for _, read := range []string{"config", "ha", "replication", "listing"} {
 		t.Run(read, func(t *testing.T) {
 			t.Parallel()
 
 			pve := &fakePVE{config: freeTestConfig(nil), volumes: freeTestVolumes(), unanswered: read}
 			client, _ := pve.serve(t)
 
+			// The listing gives up on its own, after about a minute of attempts, before the context ends.
 			diags := vmFreeImagesBeforeDestroy(t.Context(), client, client.Node("pve").VM(100), 100, false, true)
 			require.True(t, diags.HasError(), "the VM would be destroyed while its images could not go first")
+
+			assert.Equal(t, none, pve.left())
+		})
+	}
+}
+
+// TestVMFreeImagesBeforeDestroy_LeavesTheImagesToTheDestroyWhenAReadIsRefused verifies that a read PVE refuses leaves
+// every image to the destroy, without an error that would fail the delete.
+func TestVMFreeImagesBeforeDestroy_LeavesTheImagesToTheDestroyWhenAReadIsRefused(t *testing.T) {
+	t.Parallel()
+
+	none := []string{freeTestCloudInit, freeTestDisk, freeTestEFIDisk, freeTestLeftover, freeTestOtherVM}
+
+	for _, read := range []string{"config", "ha", "replication", "listing"} {
+		t.Run(read, func(t *testing.T) {
+			t.Parallel()
+
+			pve := &fakePVE{config: freeTestConfig(nil), volumes: freeTestVolumes(), refused: read}
+			client, _ := pve.serve(t)
+
+			diags := vmFreeImagesBeforeDestroy(t.Context(), client, client.Node("pve").VM(100), 100, false, true)
+			require.False(t, diags.HasError(), "%v", diags)
 
 			assert.Equal(t, none, pve.left())
 		})
