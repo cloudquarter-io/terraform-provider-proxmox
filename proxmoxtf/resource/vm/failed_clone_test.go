@@ -398,6 +398,14 @@ func TestVMCreateClone_TakesItsOwnVMOnTheVMID(t *testing.T) {
 			wantOwn:    true,
 		},
 		{
+			// PVE refuses the clone, as the VM is on pve, where the clone runs; it is not on the target node.
+			name:        "the clone to the target node finds the VM with the clone's description on the source node",
+			vmHas:       owner,
+			cloneSends:  owner,
+			toTarget:    true,
+			wantFailure: "already exists",
+		},
+		{
 			name:        "the clone's task finds a VM with another description on the target node",
 			vmHas:       "owner=another",
 			cloneSends:  owner,
