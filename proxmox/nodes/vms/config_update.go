@@ -135,10 +135,23 @@ func (u *configUpdate) notStarted(err error) bool {
 	return ok && u.c.answerOutcome(again.error) == copyNotRun && retry.IsWorkerNotStarted(again.error)
 }
 
-// attempt sends one copy, after looking for the task of a copy whose outcome is unseen.
+// attempt sends one copy, after looking for the task of a copy whose outcome is unseen. While every outcome is known and
+// a copy ran and failed, it sends none unless the config's digest shows that a copy can still run.
 func (u *configUpdate) attempt(ctx context.Context) error {
-	if u.lost && u.look(ctx) {
-		return nil
+	switch {
+	case u.lost:
+		if u.look(ctx) {
+			return nil
+		}
+	case u.ranErr != nil:
+		digest, err := u.c.configDigest(ctx)
+		if err != nil {
+			return sendAgainError{errors.Join(u.ranErr, err)}
+		}
+
+		if digest != u.digest {
+			return u.ranErr
+		}
 	}
 
 	return u.sendCopy(ctx)
