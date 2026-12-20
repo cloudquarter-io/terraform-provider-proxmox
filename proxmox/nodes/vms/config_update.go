@@ -30,7 +30,6 @@ import (
 // config lock in time. Every copy carries the config digest read before the first. qemu-server's update_vm_api refuses
 // a copy whose digest is not the config's, in the request and again in the task under the config lock, and the first
 // change a copy makes moves the digest: at most one copy changes the config, and none does once anything else has.
-// After a copy that ran and failed, the update is therefore sent again only while the config still has that digest.
 //
 // While every copy's outcome is known, the update ends as its copies' answers and tasks tell. Once a copy's outcome is
 // unseen, PVE may still run that copy, so no failure is final: the update ends when a listed task shows a copy ran it
