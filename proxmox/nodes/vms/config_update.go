@@ -30,6 +30,7 @@ import (
 // config lock in time. Every copy carries the config digest read before the first. qemu-server's update_vm_api refuses
 // a copy whose digest is not the config's, in the request and again in the task under the config lock, and the first
 // change a copy makes moves the digest: at most one copy changes the config, and none does once anything else has.
+// After a copy that ran and failed, the update is therefore sent again only while the config still has that digest.
 //
 // While every copy's outcome is known, the update ends as its copies' answers and tasks tell. Once a copy's outcome is
 // unseen, PVE may still run that copy, so no failure is final: the update ends when a listed task shows a copy ran it
@@ -135,10 +136,23 @@ func (u *configUpdate) notStarted(err error) bool {
 	return ok && u.c.answerOutcome(again.error) == copyNotRun && retry.IsWorkerNotStarted(again.error)
 }
 
-// attempt sends one copy, after looking for the task of a copy whose outcome is unseen.
+// attempt sends one copy, after looking for the task of a copy whose outcome is unseen. While every outcome is known and
+// a copy ran and failed, it sends none unless the config's digest shows that a copy can still run.
 func (u *configUpdate) attempt(ctx context.Context) error {
-	if u.lost && u.look(ctx) {
-		return nil
+	switch {
+	case u.lost:
+		if u.look(ctx) {
+			return nil
+		}
+	case u.ranErr != nil:
+		digest, err := u.c.configDigest(ctx)
+		if err != nil {
+			return sendAgainError{errors.Join(u.ranErr, err)}
+		}
+
+		if digest != u.digest {
+			return u.ranErr
+		}
 	}
 
 	return u.sendCopy(ctx)
