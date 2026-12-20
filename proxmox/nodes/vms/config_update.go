@@ -33,13 +33,15 @@ import (
 // change a copy makes moves the digest: at most one copy changes the config, and none does once anything else has.
 //
 // While every copy's outcome is known, the update ends as its copies' answers and tasks tell. Once a copy's outcome is
-// unseen, PVE may still run that copy, so no failure is final: the update ends when a listed task shows a copy ran it
-// OK, and else at the context's deadline, saying that its outcome is unknown. The task of a copy PVE ran past the
-// digest check logs the update's parameter line, which tells the update's tasks among the VM's config update tasks
-// that the node did not list before the first copy.
+// unseen, PVE may still run that copy: the update ends when a listed task shows a copy ran it OK, and else at the
+// context's deadline, saying that its outcome is unknown. The task of a copy PVE ran past the digest check logs the
+// update's parameter line, which tells the update's tasks among the VM's config update tasks that the node did not
+// list before the first copy.
 //
-// A copy that ran and failed may have changed the config. When the digest moved since, no copy can start to run any more,
-// so only one that already ran can still show: the update ends with the failure once no listed task can be that one.
+// A copy that ran and failed may have changed the config, so the update reads the digest next. When it moved, no copy
+// can start to run any more, and a copy that already ran shows in the task list within the time PVE takes to list a
+// task: the update then ends with the failures of the copies that ran and failed since the digest was last read
+// unmoved, unless a listed task ran the update and PVE could not read its status.
 type configUpdate struct {
 	c    *Client
 	body *UpdateRequestBody
@@ -62,12 +64,14 @@ type configUpdate struct {
 
 	// unchecked is set while a copy ran and failed and the config's digest was not read since.
 	unchecked bool
-	// checkedAt is when the digest was last read unmoved.
-	checkedAt time.Time
+	// failures are the errors of the copies seen to run and fail since the digest was last read unmoved.
+	failures []error
 	// movedAt is when the digest was first read to have moved after a copy ran and failed.
 	movedAt time.Time
 	// pending is set when the last look left a task to look at again, or could not list the tasks.
 	pending bool
+	// unseenRun is set once a listed task ran the update and PVE could not read its status: it may have run it OK.
+	unseenRun bool
 }
 
 // copyOutcome is what PVE did with one copy of an update.
@@ -118,7 +122,7 @@ func (c *Client) newConfigUpdate(ctx context.Context, d *UpdateRequestBody) (*co
 		return nil, err
 	}
 
-	listed, err := c.configUpdateTasks(ctx)
+	seen, err := c.configUpdateTasks(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -128,12 +132,7 @@ func (c *Client) newConfigUpdate(ctx context.Context, d *UpdateRequestBody) (*co
 		return nil, err
 	}
 
-	seen := make(map[string]struct{}, len(listed))
-	for upid := range listed {
-		seen[upid] = struct{}{}
-	}
-
-	return &configUpdate{c: c, body: d, digest: digest, line: line, seen: seen, checkedAt: time.Now()}, nil
+	return &configUpdate{c: c, body: d, digest: digest, line: line, seen: seen}, nil
 }
 
 // run sends the update within the budget of an API call's retries, past it while a copy's task does not start, and
@@ -163,11 +162,13 @@ func (u *configUpdate) notStarted(err error) bool {
 // attempt sends one copy, after looking for the task of a copy whose outcome is unseen. Once a copy ran and failed, it
 // sends none unless the config's digest shows that a copy can still run.
 func (u *configUpdate) attempt(ctx context.Context) error {
-	if u.lost && u.look(ctx) {
+	// a look before the digest is read tells the tasks that ended before it
+	if (u.lost || u.digestDue()) && u.look(ctx) {
 		return nil
 	}
 
-	if u.unchecked || (!u.lost && u.ranErr != nil) {
+	// the look may have found a copy that ran and failed
+	if u.digestDue() {
 		if err := u.checkDigest(ctx); err != nil {
 			return err
 		}
@@ -176,8 +177,14 @@ func (u *configUpdate) attempt(ctx context.Context) error {
 	return u.sendCopy(ctx)
 }
 
-// checkDigest reads the config's digest after a copy ran and failed. It returns nil when a copy can still run, the
-// failure when the digest moved, and a sendAgainError when the digest cannot be read.
+// digestDue reports whether the config's digest is to be read before another copy is sent: a copy ran and failed since
+// it was last read, or, while every outcome is known, ever.
+func (u *configUpdate) digestDue() bool {
+	return u.unchecked || (!u.lost && u.ranErr != nil)
+}
+
+// checkDigest reads the config's digest after a copy ran and failed, right after a look. It returns nil when a copy can
+// still run, the failure when the digest moved, and a sendAgainError when the digest cannot be read.
 func (u *configUpdate) checkDigest(ctx context.Context) error {
 	digest, err := u.c.configDigest(ctx)
 	if err != nil {
@@ -187,7 +194,8 @@ func (u *configUpdate) checkDigest(ctx context.Context) error {
 	u.unchecked = false
 
 	if digest == u.digest {
-		u.checkedAt = time.Now()
+		// the copies that ran and failed so far changed nothing
+		u.failures = nil
 
 		return nil
 	}
@@ -197,8 +205,13 @@ func (u *configUpdate) checkDigest(ctx context.Context) error {
 	return u.failure()
 }
 
-// failure returns the error of a copy that ran and failed.
+// failure returns the errors of the copies that ran and failed since the digest was last read unmoved, or else that of
+// the first copy that ran and failed.
 func (u *configUpdate) failure() error {
+	if len(u.failures) > 0 {
+		return errors.Join(u.failures...)
+	}
+
 	if u.ranErr != nil {
 		return u.ranErr
 	}
@@ -221,6 +234,7 @@ func (u *configUpdate) sendCopy(ctx context.Context) error {
 	case copyNotRun:
 	case copyRanLockTimeout, copyRanFailed:
 		u.unchecked = true
+		u.failures = append(u.failures, err)
 
 		if u.ranErr == nil {
 			u.ranErr = err
@@ -310,7 +324,7 @@ func (u *configUpdate) await(ctx context.Context, cause error) error {
 			}
 		}
 
-		if !u.movedAt.IsZero() {
+		if !u.movedAt.IsZero() && !u.unseenRun {
 			if u.pending || time.Since(u.movedAt) < taskListedWithin {
 				return errNotYet
 			}
@@ -402,16 +416,20 @@ func (u *configUpdate) look(ctx context.Context) bool {
 			return true
 		}
 
+		failed := fmt.Errorf("task %s failed: %s", upid, status.ExitCode)
 		if u.lookedErr == nil {
-			u.lookedErr = fmt.Errorf("task %s failed: %s", upid, status.ExitCode)
+			u.lookedErr = failed
 		}
 
-		// A task that ended before the digest was last read unmoved changed nothing, and a status PVE could not read does
-		// not tell that the task failed. The list gives the end in whole seconds.
-		ended := listed[upid]
-		if (ended == 0 || ended >= u.checkedAt.Unix()) && u.c.statusOutcome(status.ExitCode) != copyLost {
-			u.unchecked = true
+		// a status PVE could not read does not tell that the task failed
+		if u.c.statusOutcome(status.ExitCode) == copyLost {
+			u.unseenRun = true
+
+			continue
 		}
+
+		u.unchecked = true
+		u.failures = append(u.failures, failed)
 	}
 
 	return false
@@ -516,13 +534,11 @@ func (c *Client) configDigest(ctx context.Context) (string, error) {
 	return resBody.Data.Digest, nil
 }
 
-// configUpdateTasks returns the VM's config update tasks its node lists, running or ended, by ID, with the Unix time
-// each ended at, 0 while it runs.
-func (c *Client) configUpdateTasks(ctx context.Context) (map[string]int64, error) {
+// configUpdateTasks returns the IDs of the VM's config update tasks its node lists, running or ended.
+func (c *Client) configUpdateTasks(ctx context.Context) (map[string]struct{}, error) {
 	resBody := &struct {
 		Data []struct {
-			UPID    string `json:"upid"`
-			EndTime int64  `json:"endtime"`
+			UPID string `json:"upid"`
 		} `json:"data"`
 	}{}
 
@@ -537,9 +553,9 @@ func (c *Client) configUpdateTasks(ctx context.Context) (map[string]int64, error
 		return nil, fmt.Errorf("error listing the VM's config update tasks: %w", err)
 	}
 
-	ids := make(map[string]int64, len(resBody.Data))
+	ids := make(map[string]struct{}, len(resBody.Data))
 	for _, task := range resBody.Data {
-		ids[task.UPID] = task.EndTime
+		ids[task.UPID] = struct{}{}
 	}
 
 	return ids, nil

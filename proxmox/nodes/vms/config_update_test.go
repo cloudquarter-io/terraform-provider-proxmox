@@ -67,8 +67,8 @@ type fakeCopy struct {
 	unregistered  bool          // the task starts, but is listed only when it ends, and the client is answered "got timeout"
 	registerError string        // what the client is answered for an unregistered task, if not "got timeout"
 	// listAfter lists the task this long after it starts. PVE lists a task once it registered it, which takes up to 10
-	// seconds, or, when the registration timed out, when it ends: listAfter also makes later schedules, which are no
-	// easier for the client.
+	// seconds, or, when the registration timed out, when it ends: a listAfter over 10 seconds without unregistered
+	// stands for a schedule PVE does not make.
 	listAfter         time.Duration
 	statusErrors      int           // the node answers this many polls of the task's status with an error
 	statusErrorsAtEnd int           // the node answers this many polls of the task's status with an error once it ended
@@ -176,13 +176,7 @@ func (f *fakeNode) DoRequest(ctx context.Context, method, path string, reqBody, 
 				continue
 			}
 
-			// PVE gives the end of a task that ended, in whole seconds
-			entry := map[string]any{"upid": task.upid}
-			if !now.Before(task.end) {
-				entry["endtime"] = task.end.Unix()
-			}
-
-			listed = append(listed, entry)
+			listed = append(listed, map[string]any{"upid": task.upid})
 		}
 
 		return reply(resBody, listed)
@@ -927,6 +921,28 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 			wantErr:  fakeRBDError,
 			wantSent: 2,
 			wantRan:  1,
+		},
+		{
+			// the copy that arrives late runs and ends OK, and PVE cannot read its status
+			name: "an update whose copy that arrives late ran with a status PVE could not read fails as unknown",
+			copies: []fakeCopy{
+				{arriveAfter: 1500 * time.Millisecond, exitUnread: fakeUnreadStatus},
+				{fail: fakeStorageLockErr, failsUnchanged: true, hold: time.Second},
+				{},
+			},
+			wantErr:     unknownOutcome,
+			wantSent:    3,
+			wantRan:     1,
+			wantLateRan: 1,
+		},
+		{
+			// the second copy's answer is lost; the first copy's failure changed nothing
+			name:       "an update ends with the error of the copy that failed after changing the config",
+			copies:     []fakeCopy{{fail: fakeStorageLockErr, failsUnchanged: true}, {lostAnswer: true, fail: fakeRBDError}, {}},
+			wantErr:    fakeRBDError,
+			wantErrNot: fakeStorageLockErr,
+			wantSent:   2,
+			wantRan:    1,
 		},
 		{
 			// the failed copy's task outlives the background delay, so the client waits for it
