@@ -544,8 +544,10 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 		wantErr  string
 		// wantErrToo is what else the error says, and wantErrNot what it must not.
 		wantErrToo, wantErrNot string
-		wantSent               int
-		wantRan                int
+		// wantErrOnce is set when the error says wantErr once.
+		wantErrOnce bool
+		wantSent    int
+		wantRan     int
 		// wantLate and wantLateRan are how many requests reach the node after the client was answered, refused for
 		// the digest and run.
 		wantLate, wantLateRan int
@@ -908,19 +910,21 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 		},
 		{
 			// the copy whose answer was lost never ran
-			name:       "an update that failed on a lock timeout after changing the config fails with that error when an earlier answer was lost",
-			copies:     []fakeCopy{{notDelivered: true}, {fail: fakeStorageLockErr, writesFirst: true, hold: 12 * time.Second}, {}},
-			wantErr:    fakeStorageLockErr,
-			wantErrNot: checksumMismatch,
-			wantSent:   2,
-			wantRan:    1,
+			name:        "an update that failed on a lock timeout after changing the config fails with that error when an earlier answer was lost",
+			copies:      []fakeCopy{{notDelivered: true}, {fail: fakeStorageLockErr, writesFirst: true, hold: 12 * time.Second}, {}},
+			wantErr:     fakeStorageLockErr,
+			wantErrOnce: true,
+			wantErrNot:  checksumMismatch,
+			wantSent:    2,
+			wantRan:     1,
 		},
 		{
-			name:     "an update that failed for good after changing the config fails with that error when an earlier answer was lost",
-			copies:   []fakeCopy{{notDelivered: true}, {fail: fakeRBDError}, {}},
-			wantErr:  fakeRBDError,
-			wantSent: 2,
-			wantRan:  1,
+			name:        "an update that failed for good after changing the config fails with that error when an earlier answer was lost",
+			copies:      []fakeCopy{{notDelivered: true}, {fail: fakeRBDError}, {}},
+			wantErr:     fakeRBDError,
+			wantErrOnce: true,
+			wantSent:    2,
+			wantRan:     1,
 		},
 		{
 			// the copy that arrives late runs and ends OK, and PVE cannot read its status
@@ -1139,6 +1143,10 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 					require.Error(t, err)
 					assert.Contains(t, err.Error(), tt.wantErr)
 					assert.Contains(t, err.Error(), tt.wantErrToo)
+
+					if tt.wantErrOnce {
+						assert.Equal(t, 1, strings.Count(err.Error(), tt.wantErr), "times the error says %q: %s", tt.wantErr, err)
+					}
 
 					if tt.wantErrNot != "" {
 						assert.NotContains(t, err.Error(), tt.wantErrNot)

@@ -38,10 +38,9 @@ import (
 // update's parameter line, which tells the update's tasks among the VM's config update tasks that the node did not
 // list before the first copy.
 //
-// A copy that ran and failed may have changed the config, so the update reads the digest next. When it moved, no copy
-// can start to run any more, and a copy that already ran shows in the task list within the time PVE takes to list a
-// task: the update then ends with the failures of the copies that ran and failed since the digest was last read
-// unmoved, unless a listed task ran the update and PVE could not read its status.
+// A copy that ran and failed may have changed the config. When the digest moved since, no copy can start to run any
+// more: once a copy past the check would be listed, the update ends with the failures seen since the digest was last
+// read unmoved, unless a listed task ran the update and PVE could not read its status.
 type configUpdate struct {
 	c    *Client
 	body *UpdateRequestBody
@@ -212,11 +211,7 @@ func (u *configUpdate) failure() error {
 		return errors.Join(u.failures...)
 	}
 
-	if u.ranErr != nil {
-		return u.ranErr
-	}
-
-	return u.lookedErr
+	return u.ranErr
 }
 
 // sendCopy sends one copy and keeps what its outcome shows. It returns nil when the copy ran the update, a
@@ -429,7 +424,11 @@ func (u *configUpdate) look(ctx context.Context) bool {
 		}
 
 		u.unchecked = true
-		u.failures = append(u.failures, failed)
+
+		// a copy whose task failed within the background delay was answered with the task's status
+		if !slices.ContainsFunc(u.failures, func(err error) bool { return strings.Contains(err.Error(), status.ExitCode) }) {
+			u.failures = append(u.failures, failed)
+		}
 	}
 
 	return false
