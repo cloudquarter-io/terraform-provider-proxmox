@@ -67,8 +67,8 @@ type fakeCopy struct {
 	unregistered  bool          // the task starts, but is listed only when it ends, and the client is answered "got timeout"
 	registerError string        // what the client is answered for an unregistered task, if not "got timeout"
 	// listAfter lists the task this long after it starts. PVE lists a task once it registered it, which takes up to 10
-	// seconds, or, when the registration timed out, when it ends: listAfter also makes later schedules, which are no
-	// easier for the client.
+	// seconds, or, when the registration timed out, when it ends: a listAfter over 10 seconds without unregistered
+	// stands for a schedule PVE does not make.
 	listAfter         time.Duration
 	statusErrors      int           // the node answers this many polls of the task's status with an error
 	statusErrorsAtEnd int           // the node answers this many polls of the task's status with an error once it ended
@@ -172,9 +172,11 @@ func (f *fakeNode) DoRequest(ctx context.Context, method, path string, reqBody, 
 		var listed []map[string]any
 
 		for _, task := range f.tasks {
-			if !task.listed.After(now) {
-				listed = append(listed, map[string]any{"upid": task.upid})
+			if task.listed.After(now) {
+				continue
 			}
+
+			listed = append(listed, map[string]any{"upid": task.upid})
 		}
 
 		return reply(resBody, listed)
@@ -542,8 +544,10 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 		wantErr  string
 		// wantErrToo is what else the error says, and wantErrNot what it must not.
 		wantErrToo, wantErrNot string
-		wantSent               int
-		wantRan                int
+		// wantErrOnce is set when the error says wantErr once.
+		wantErrOnce bool
+		wantSent    int
+		wantRan     int
 		// wantLate and wantLateRan are how many requests reach the node after the client was answered, refused for
 		// the digest and run.
 		wantLate, wantLateRan int
@@ -890,12 +894,91 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 			wantRan:    0,
 		},
 		{
-			name:       "an update whose copy failed on a lock timeout after changing the config fails as unknown when its answer was lost",
-			copies:     []fakeCopy{{lostAnswer: true, fail: fakeStorageLockErr}, {}},
-			wantErr:    unknownOutcome,
-			wantErrToo: fakeStorageLockErr,
+			name:     "an update whose copy failed on a lock timeout after changing the config fails with that error when its answer was lost",
+			copies:   []fakeCopy{{lostAnswer: true, fail: fakeStorageLockErr}, {}},
+			wantErr:  fakeStorageLockErr,
+			wantSent: 1,
+			wantRan:  1,
+		},
+		{
+			// the copy sent again is refused before the failed one is listed
+			name:     "an update whose copy failed after changing the config fails with its error when its answer was lost and it is listed late",
+			copies:   []fakeCopy{{lostAnswer: true, fail: fakeNFSError, listAfter: 10 * time.Second}, {}},
+			wantErr:  fakeNFSError,
+			wantSent: 2,
+			wantRan:  1,
+		},
+		{
+			// the copy whose answer was lost never ran
+			name:        "an update that failed on a lock timeout after changing the config fails with that error when an earlier answer was lost",
+			copies:      []fakeCopy{{notDelivered: true}, {fail: fakeStorageLockErr, writesFirst: true, hold: 12 * time.Second}, {}},
+			wantErr:     fakeStorageLockErr,
+			wantErrOnce: true,
+			wantErrNot:  checksumMismatch,
+			wantSent:    2,
+			wantRan:     1,
+		},
+		{
+			name:        "an update that failed for good after changing the config fails with that error when an earlier answer was lost",
+			copies:      []fakeCopy{{notDelivered: true}, {fail: fakeRBDError}, {}},
+			wantErr:     fakeRBDError,
+			wantErrOnce: true,
+			wantSent:    2,
+			wantRan:     1,
+		},
+		{
+			// the copy that arrives late runs and ends OK, and PVE cannot read its status
+			name: "an update whose copy that arrives late ran with a status PVE could not read fails as unknown",
+			copies: []fakeCopy{
+				{arriveAfter: 1500 * time.Millisecond, exitUnread: fakeUnreadStatus},
+				{fail: fakeStorageLockErr, failsUnchanged: true, hold: time.Second},
+				{},
+			},
+			wantErr:     unknownOutcome,
+			wantSent:    3,
+			wantRan:     1,
+			wantLateRan: 1,
+		},
+		{
+			// the second copy's answer is lost; the first copy's failure changed nothing
+			name:       "an update ends with the error of the copy that failed after changing the config",
+			copies:     []fakeCopy{{fail: fakeStorageLockErr, failsUnchanged: true}, {lostAnswer: true, fail: fakeRBDError}, {}},
+			wantErr:    fakeRBDError,
+			wantErrNot: fakeStorageLockErr,
 			wantSent:   2,
 			wantRan:    1,
+		},
+		{
+			// the failed copy's task outlives the background delay, so the client waits for it
+			name:     "an update whose task failed for good after changing the config fails with that error when an earlier answer was lost",
+			copies:   []fakeCopy{{notDelivered: true}, {fail: fakeRBDError, hold: 8 * time.Second}, {}},
+			wantErr:  fakeRBDError,
+			wantSent: 2,
+			wantRan:  1,
+		},
+		{
+			name:           "an update that failed after changing the config fails with that error when an earlier answer was lost and a digest read fails",
+			copies:         []fakeCopy{{notDelivered: true}, {fail: fakeRBDError}, {}},
+			failConfigRead: 2,
+			wantErr:        fakeRBDError,
+			wantSent:       2,
+			wantRan:        1,
+		},
+		{
+			// it runs before the digest is read, and is listed as late as PVE lists a task that it registers
+			name:        "an update whose copy sent again failed before changing the config is found by the task of the copy that ran after it",
+			copies:      []fakeCopy{{arriveAfter: 1500 * time.Millisecond, listAfter: 10 * time.Second}, {fail: fakeStorageLockErr, failsUnchanged: true, hold: time.Second}, {}},
+			wantSent:    2,
+			wantRan:     1,
+			wantLateRan: 1,
+		},
+		{
+			// as above, with a task that changes the config at once and runs on
+			name:        "an update whose copy sent again failed before changing the config waits for the running copy that changed it",
+			copies:      []fakeCopy{{arriveAfter: 1500 * time.Millisecond, writesFirst: true, hold: 5 * time.Minute}, {fail: fakeStorageLockErr, failsUnchanged: true, hold: time.Second}, {}},
+			wantSent:    2,
+			wantRan:     1,
+			wantLateRan: 1,
 		},
 		{
 			name:     "an update that failed on a lock timeout before changing the config is sent again",
@@ -1061,6 +1144,10 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 					assert.Contains(t, err.Error(), tt.wantErr)
 					assert.Contains(t, err.Error(), tt.wantErrToo)
 
+					if tt.wantErrOnce {
+						assert.Equal(t, 1, strings.Count(err.Error(), tt.wantErr), "times the error says %q: %s", tt.wantErr, err)
+					}
+
 					if tt.wantErrNot != "" {
 						assert.NotContains(t, err.Error(), tt.wantErrNot)
 					}
@@ -1070,6 +1157,10 @@ func TestConfigUpdateSentAgain(t *testing.T) {
 					assert.Equal(t, unknown, strings.Contains(err.Error(), "is unknown"), "failed as unknown")
 					assert.Equal(t, (unknown || tt.untilEnd) && !tt.noDeadline, time.Since(start) >= 10*time.Minute,
 						"waited until the context ended")
+
+					if !unknown && !tt.untilEnd {
+						assert.Less(t, time.Since(start), time.Minute, "ended within seconds")
+					}
 
 					if tt.noDeadline {
 						assert.Less(t, time.Since(start), time.Hour, "returned before the context ended")
