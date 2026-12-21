@@ -320,6 +320,8 @@ type GetStatusResponseData struct {
 	Lock             *string           `json:"lock,omitempty"`
 	MemoryAllocation *int64            `json:"maxmem,omitempty"`
 	Name             *string           `json:"name,omitempty"`
+	NetOut           *int64            `json:"netout,omitempty"`
+	NICs             map[string]any    `json:"nics,omitempty"`
 	PID              *int              `json:"pid,omitempty"`
 	QMPStatus        *string           `json:"qmpstatus,omitempty"`
 	RootDiskSize     *int64            `json:"maxdisk,omitempty"`

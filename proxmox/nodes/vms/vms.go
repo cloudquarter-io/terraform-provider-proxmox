@@ -745,11 +745,29 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 	}
 
 	var (
-		result   *GetQEMUNetworkInterfacesResponseData
-		rejected []string
+		result    *GetQEMUNetworkInterfacesResponseData
+		rejected  []string
+		guestSent bool
 	)
 
 	err := op.DoPoll(ctxWithTimeout, func() error {
+		if !guestSent {
+			sent, err := c.guestHasSent(ctxWithTimeout)
+			if err != nil {
+				if httpError, ok := errors.AsType[*api.HTTPError](err); ok && httpError.Code == http.StatusForbidden {
+					return err
+				}
+
+				return errNoIPsYet
+			}
+
+			if !sent {
+				return errNoIPsYet
+			}
+
+			guestSent = true
+		}
+
 		data, err := c.GetVMNetworkInterfacesFromAgent(ctxWithTimeout)
 		if err != nil {
 			if httpError, ok := errors.AsType[*api.HTTPError](err); ok {
@@ -803,6 +821,23 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 	}
 
 	return result, nil
+}
+
+// guestHasSent tells whether the guest has sent anything through its network devices, read from the VM's status,
+// which Proxmox takes from the host without the agent. Until then the guest's network is not up and neither is its
+// agent, and each question to the agent holds one of the node's API workers for the 3 seconds Proxmox waits on its
+// ping. A VM with no network device on the host has nothing to read, and the agent is asked at once.
+func (c *Client) guestHasSent(ctx context.Context) (bool, error) {
+	status, err := c.GetVMStatus(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if len(status.NICs) == 0 {
+		return true, nil
+	}
+
+	return status.NetOut != nil && *status.NetOut > 0, nil
 }
 
 // WaitForVMConfigUnlock waits for a virtual machine configuration to become unlocked.
