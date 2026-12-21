@@ -8,6 +8,7 @@ package vms
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -33,6 +34,8 @@ type bootPlan struct {
 	noNICs bool
 	// statusErrs are the answers of the first status reads, nil for a status.
 	statusErrs []error
+	// statusTakes is how long each status read takes.
+	statusTakes time.Duration
 }
 
 // fakeBootingVM is a VM booting by its plan.
@@ -58,7 +61,7 @@ func (f *fakeBootingVM) IsRootTicket(context.Context) bool { return false }
 
 func (f *fakeBootingVM) HTTP() *http.Client { return nil }
 
-func (f *fakeBootingVM) DoRequest(_ context.Context, method, path string, _, resBody any) error {
+func (f *fakeBootingVM) DoRequest(ctx context.Context, method, path string, _, resBody any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -67,6 +70,14 @@ func (f *fakeBootingVM) DoRequest(_ context.Context, method, path string, _, res
 	switch {
 	case method == http.MethodGet && path == "nodes/pve/qemu/100/status/current":
 		f.statusReads++
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("status read: %w", ctx.Err())
+		case <-time.After(f.statusTakes):
+		}
+
+		now = time.Since(f.start)
 		if f.statusReads <= len(f.statusErrs) && f.statusErrs[f.statusReads-1] != nil {
 			return f.statusErrs[f.statusReads-1]
 		}
@@ -168,7 +179,12 @@ func TestWaitForNetworkInterfacesAsksTheAgentOnceTheGuestHasSent(t *testing.T) {
 		{
 			name:    "a status that cannot be read until the timeout ends the wait without the agent asked",
 			vm:      bootPlan{statusErrs: slices.Repeat([]error{nodeBusy}, 200)},
-			wantErr: "its status could not be read, so its agent was not asked",
+			wantErr: "its status could not be read, so its agent was not asked: error retrieving VM status: received an HTTP 596 response - Reason: Connection timed out",
+		},
+		{
+			name:    "a status read the timeout cuts off does not change why the agent was not asked",
+			vm:      bootPlan{neverSends: true, statusTakes: 13 * time.Second},
+			wantErr: "the guest has sent nothing on its network devices, so its agent was not asked",
 		},
 		{
 			name:    "a guest that never sends anything times out without its agent asked",
