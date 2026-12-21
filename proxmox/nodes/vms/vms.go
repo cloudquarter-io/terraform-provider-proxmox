@@ -748,11 +748,14 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 		result    *GetQEMUNetworkInterfacesResponseData
 		rejected  []string
 		guestSent bool
+		statusErr error
 	)
 
 	err := op.DoPoll(ctxWithTimeout, func() error {
 		if !guestSent {
 			sent, err := c.guestHasSent(ctxWithTimeout)
+
+			statusErr = err
 			if err != nil {
 				if httpError, ok := errors.AsType[*api.HTTPError](err); ok && httpError.Code == http.StatusForbidden {
 					return err
@@ -810,9 +813,19 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 	})
 
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		unasked := ""
+
+		switch {
+		case guestSent:
+		case statusErr != nil:
+			unasked = fmt.Sprintf(": its status could not be read, so its agent was not asked: %v", statusErr)
+		default:
+			unasked = ": the guest has sent nothing on its network devices, so its agent was not asked"
+		}
+
 		return nil, fmt.Errorf(
-			"timeout while waiting for the QEMU agent on VM \"%d\" to publish the network interfaces%s",
-			c.VMID, ip.RejectedSuffix(rejected),
+			"timeout while waiting for the QEMU agent on VM \"%d\" to publish the network interfaces%s%s",
+			c.VMID, unasked, ip.RejectedSuffix(rejected),
 		)
 	}
 

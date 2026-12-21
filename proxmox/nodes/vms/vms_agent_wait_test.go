@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -165,9 +166,14 @@ func TestWaitForNetworkInterfacesAsksTheAgentOnceTheGuestHasSent(t *testing.T) {
 			wantStatusReads: 1,
 		},
 		{
+			name:    "a status that cannot be read until the timeout ends the wait without the agent asked",
+			vm:      bootPlan{statusErrs: slices.Repeat([]error{nodeBusy}, 200)},
+			wantErr: "its status could not be read, so its agent was not asked",
+		},
+		{
 			name:    "a guest that never sends anything times out without its agent asked",
 			vm:      bootPlan{neverSends: true},
-			wantErr: "timeout while waiting for the QEMU agent",
+			wantErr: "the guest has sent nothing on its network devices, so its agent was not asked",
 		},
 	}
 
