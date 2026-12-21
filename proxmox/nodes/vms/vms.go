@@ -754,7 +754,7 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 	err := op.DoPoll(ctxWithTimeout, func() error {
 		if !guestSent {
 			sent, err := c.guestHasSent(ctxWithTimeout)
-			if err != nil && ctxWithTimeout.Err() != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				// a read the wait's own end cut off says nothing about the VM
 				return errNoIPsYet
 			}

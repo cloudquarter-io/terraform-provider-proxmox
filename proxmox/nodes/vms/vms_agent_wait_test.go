@@ -34,8 +34,10 @@ type bootPlan struct {
 	noNICs bool
 	// statusErrs are the answers of the first status reads, nil for a status.
 	statusErrs []error
-	// statusTakes is how long each status read takes.
+	// statusTakes is how long each status read takes, and lateAnswers whether a read the wait
+	// stops waiting for still answers when it is done.
 	statusTakes time.Duration
+	lateAnswers bool
 }
 
 // fakeBootingVM is a VM booting by its plan.
@@ -71,10 +73,14 @@ func (f *fakeBootingVM) DoRequest(ctx context.Context, method, path string, _, r
 	case method == http.MethodGet && path == "nodes/pve/qemu/100/status/current":
 		f.statusReads++
 
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("status read: %w", ctx.Err())
-		case <-time.After(f.statusTakes):
+		if f.lateAnswers {
+			time.Sleep(f.statusTakes)
+		} else {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("status read: %w", ctx.Err())
+			case <-time.After(f.statusTakes):
+			}
 		}
 
 		now = time.Since(f.start)
@@ -185,6 +191,15 @@ func TestWaitForNetworkInterfacesAsksTheAgentOnceTheGuestHasSent(t *testing.T) {
 			name:    "a status read the timeout cuts off does not change why the agent was not asked",
 			vm:      bootPlan{neverSends: true, statusTakes: 13 * time.Second},
 			wantErr: "the guest has sent nothing on its network devices, so its agent was not asked",
+		},
+		{
+			name: "a refused status read that answers after the timeout still ends the wait as refused",
+			vm: bootPlan{
+				neverSends: true, statusTakes: 13 * time.Second, lateAnswers: true,
+				statusErrs: append(make([]error, 8), statusRefused),
+			},
+			wantErr:         "Permission check failed",
+			wantStatusReads: 9,
 		},
 		{
 			name:    "a guest that never sends anything times out without its agent asked",
