@@ -745,11 +745,36 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 	}
 
 	var (
-		result   *GetQEMUNetworkInterfacesResponseData
-		rejected []string
+		result    *GetQEMUNetworkInterfacesResponseData
+		rejected  []string
+		guestSent bool
+		statusErr error
 	)
 
 	err := op.DoPoll(ctxWithTimeout, func() error {
+		if !guestSent {
+			sent, err := c.guestHasSent(ctxWithTimeout)
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				// a read the wait's own end cut off says nothing about the VM
+				return errNoIPsYet
+			}
+
+			statusErr = err
+			if err != nil {
+				if httpError, ok := errors.AsType[*api.HTTPError](err); ok && httpError.Code == http.StatusForbidden {
+					return err
+				}
+
+				return errNoIPsYet
+			}
+
+			if !sent {
+				return errNoIPsYet
+			}
+
+			guestSent = true
+		}
+
 		data, err := c.GetVMNetworkInterfacesFromAgent(ctxWithTimeout)
 		if err != nil {
 			if httpError, ok := errors.AsType[*api.HTTPError](err); ok {
@@ -792,9 +817,19 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 	})
 
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		unasked := ""
+
+		switch {
+		case guestSent:
+		case statusErr != nil:
+			unasked = fmt.Sprintf(": its status could not be read, so its agent was not asked: %v", statusErr)
+		default:
+			unasked = ": the guest has sent nothing on its network devices, so its agent was not asked"
+		}
+
 		return nil, fmt.Errorf(
-			"timeout while waiting for the QEMU agent on VM \"%d\" to publish the network interfaces%s",
-			c.VMID, ip.RejectedSuffix(rejected),
+			"timeout while waiting for the QEMU agent on VM \"%d\" to publish the network interfaces%s%s",
+			c.VMID, unasked, ip.RejectedSuffix(rejected),
 		)
 	}
 
@@ -803,6 +838,23 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 	}
 
 	return result, nil
+}
+
+// guestHasSent tells whether the guest has sent anything through its network devices, read from the VM's status,
+// which Proxmox takes from the host without the agent. Until then the guest's network is not up and neither is its
+// agent, and each question to the agent holds one of the node's API workers for the 3 seconds Proxmox waits on its
+// ping. A VM with no network device on the host has nothing to read, and the agent is asked at once.
+func (c *Client) guestHasSent(ctx context.Context) (bool, error) {
+	status, err := c.GetVMStatus(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if len(status.NICs) == 0 {
+		return true, nil
+	}
+
+	return status.NetOut != nil && *status.NetOut > 0, nil
 }
 
 // WaitForVMConfigUnlock waits for a virtual machine configuration to become unlocked.
