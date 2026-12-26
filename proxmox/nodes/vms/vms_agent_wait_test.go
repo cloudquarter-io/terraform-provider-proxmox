@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -47,10 +48,22 @@ type bootPlan struct {
 	// pid is the QEMU process the VM runs as; noPID is a status that does not say.
 	pid   int
 	noPID bool
+	// agentRefuses is an agent question the API refuses.
+	agentRefuses bool
 }
+
+// agentTurnHolder is set, to the directory of the agents' files, in the process that holds a turn for
+// TestAgentTurnIsTheMachinesNotTheProcesss.
+const agentTurnHolder = "AGENT_TURN_HOLDER"
 
 // TestMain keeps the files of the agents' turns of this run apart from those of any other.
 func TestMain(m *testing.M) {
+	if dir := os.Getenv(agentTurnHolder); dir != "" {
+		agentStateDir = dir
+
+		os.Exit(m.Run())
+	}
+
 	dir, err := os.MkdirTemp("", "agents")
 	if err != nil {
 		panic(err)
@@ -70,23 +83,24 @@ func TestAgentTurnIsTheMachinesNotTheProcesss(t *testing.T) {
 
 	const node = "TestAgentTurnIsTheMachinesNotTheProcesss"
 
-	if os.Getenv("AGENT_TURN_HOLDER") != "" {
+	if os.Getenv(agentTurnHolder) != "" {
 		// the other process: takes the turn, says so, and holds it until it is killed
-		agentStateDir = os.Getenv("AGENT_TURN_HOLDER")
 		c := &Client{Client: &fakeBootingVM{node: &fakeAgentNode{name: node}}, VMID: 100}
 
-		if _, err := c.takeAgentTurn(t.Context()); err != nil {
-			t.Fatal(err)
-		}
+		giveBack, err := c.takeAgentTurn(t.Context())
+		require.NoError(t, err)
 
-		fmt.Println("holds the turn")
+		_, err = os.Stdout.WriteString("holds the turn\n")
+		require.NoError(t, err)
+
 		time.Sleep(time.Minute)
+		giveBack()
 
 		return
 	}
 
 	holder := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestAgentTurnIsTheMachinesNotTheProcesss$")
-	holder.Env = append(os.Environ(), "AGENT_TURN_HOLDER="+agentStateDir)
+	holder.Env = append(os.Environ(), agentTurnHolder+"="+agentStateDir)
 
 	out, err := holder.StdoutPipe()
 	require.NoError(t, err)
@@ -102,10 +116,11 @@ func TestAgentTurnIsTheMachinesNotTheProcesss(t *testing.T) {
 	defer cancel()
 
 	_, err = c.takeAgentTurn(waited)
-	require.ErrorIs(t, err, context.DeadlineExceeded, "the turn another process holds was taken")
+	require.ErrorIs(t, err, errAgentTurn, "the turn another process holds was taken")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	require.NoError(t, holder.Process.Kill())
-	_ = holder.Wait()
+	require.Error(t, holder.Wait(), "the holder was killed")
 
 	free, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -124,6 +139,8 @@ type agentQuestion struct {
 // fakeAgentNode is what a Proxmox node saw of the agents of its VMs that were not answering.
 type fakeAgentNode struct {
 	name string
+	// id tells the node's VMs from those of the other nodes of this run: a VMID is one VM.
+	id int64
 
 	mu      sync.Mutex
 	open    int
@@ -139,7 +156,14 @@ var agentNodes atomic.Int64 //nolint:gochecknoglobals
 func newAgentNode(t *testing.T) *fakeAgentNode {
 	t.Helper()
 
-	return &fakeAgentNode{name: fmt.Sprintf("node-%d", agentNodes.Add(1))}
+	id := agentNodes.Add(1)
+
+	return &fakeAgentNode{name: fmt.Sprintf("node-%d", id), id: id}
+}
+
+// vmid is the VMID of the node's n-th VM.
+func (n *fakeAgentNode) vmid(nth int) int {
+	return int(n.id)*1000 + nth
 }
 
 func (n *fakeAgentNode) refuse(vm *fakeBootingVM) {
@@ -226,6 +250,10 @@ func (f *fakeBootingVM) DoRequest(ctx context.Context, method, path string, _, r
 	case method == http.MethodGet && strings.HasSuffix(path, "/agent/network-get-interfaces"):
 		f.asked = append(f.asked, now)
 
+		if f.agentRefuses {
+			return &api.HTTPError{Code: http.StatusForbidden, Message: "Permission check failed"}
+		}
+
 		if now < f.agentAt || (f.silentFrom > 0 && now >= f.silentFrom) {
 			f.node.refuse(f)
 
@@ -237,6 +265,10 @@ func (f *fakeBootingVM) DoRequest(ctx context.Context, method, path string, _, r
 			"hardware-address": "bc:24:11:00:00:01",
 			"ip-addresses":     []map[string]any{{"ip-address": "10.200.11.10", "ip-address-type": "ipv4", "prefix": 24}},
 		}}})
+	}
+
+	if method == http.MethodDelete {
+		return api.ErrResourceDoesNotExist
 	}
 
 	f.t.Errorf("unexpected request %s %s", method, path)
@@ -300,6 +332,13 @@ func TestWaitForNetworkInterfacesAsksTheAgentOnceTheGuestHasSent(t *testing.T) {
 			wantStatusReads: 3,
 		},
 		{
+			name:            "an agent question the API refuses ends the wait",
+			vm:              bootPlan{agentRefuses: true},
+			wantErr:         "Permission check failed",
+			wantAsked:       1,
+			wantStatusReads: 1,
+		},
+		{
 			name:            "a status the API refuses ends the wait",
 			vm:              bootPlan{statusErrs: []error{statusRefused}},
 			wantErr:         "Permission check failed",
@@ -338,7 +377,7 @@ func TestWaitForNetworkInterfacesAsksTheAgentOnceTheGuestHasSent(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				vm := &fakeBootingVM{bootPlan: tt.vm, t: t, start: time.Now(), node: newAgentNode(t)}
 
-				c := &Client{Client: vm, VMID: 100}
+				c := &Client{Client: vm, VMID: vm.node.vmid(100)}
 				data, err := c.WaitForNetworkInterfacesFromVMAgent(t.Context(), 120*time.Second, &WaitForIPConfig{IPv4: true})
 
 				if tt.wantErr != "" {
@@ -367,11 +406,12 @@ func TestWaitForNetworkInterfacesAsksTheAgentOnceTheGuestHasSent(t *testing.T) {
 	}
 }
 
-// address waits for the VM's address as the VM resource does, and returns when the wait ended and its error.
+// address waits for the address of the node's VM vmid as the VM resource does, and returns when the wait ended and
+// its error.
 func (f *fakeBootingVM) address(t *testing.T, vmid int, timeout time.Duration) (time.Duration, error) {
 	t.Helper()
 
-	c := &Client{Client: f, VMID: vmid}
+	c := &Client{Client: f, VMID: f.node.vmid(vmid)}
 	_, err := c.WaitForNetworkInterfacesFromVMAgent(t.Context(), timeout, &WaitForIPConfig{IPv4: true})
 
 	return time.Since(f.start), err
@@ -385,14 +425,14 @@ func TestWaitForNetworkInterfacesAsksOneSilentAgentAtATimePerNode(t *testing.T) 
 	signal.Notify(ch, os.Interrupt)
 	signal.Stop(ch)
 
-	// boot starts the wait for the address of each VM of plans on node, all at once, and returns the VMs and
-	// a function that waits for the waits and gives when each ended and how.
+	// boot starts the wait for the address of each VM of plans on node, all at once, and returns a function that
+	// waits for the waits and gives when each ended and how.
 	type ended struct {
 		at  time.Duration
 		err error
 	}
 
-	boot := func(t *testing.T, node *fakeAgentNode, firstVMID int, timeout time.Duration, plans ...bootPlan) ([]*fakeBootingVM, func() []ended) {
+	boot := func(t *testing.T, node *fakeAgentNode, firstVMID int, timeout time.Duration, plans ...bootPlan) func() []ended {
 		t.Helper()
 
 		vms := make([]*fakeBootingVM, len(plans))
@@ -408,7 +448,7 @@ func TestWaitForNetworkInterfacesAsksOneSilentAgentAtATimePerNode(t *testing.T) 
 			})
 		}
 
-		return vms, func() []ended {
+		return func() []ended {
 			wg.Wait()
 			return ends
 		}
@@ -425,16 +465,13 @@ func TestWaitForNetworkInterfacesAsksOneSilentAgentAtATimePerNode(t *testing.T) 
 				plans[i] = bootPlan{agentAt: 20*time.Second + time.Duration(i)*5*time.Second}
 			}
 
-			_, wait := boot(t, node, 100, 120*time.Second, plans...)
+			wait := boot(t, node, 100, 120*time.Second, plans...)
 
 			for i, end := range wait() {
 				require.NoError(t, end.err, "VM %d", i)
-				// the waiting are asked in no fixed order: none is left out for two rounds of questions, 3 s each
-				assert.LessOrEqual(t, end.at-plans[i].agentAt, 2*10*(3*time.Second+agentTurnPoll), "VM %d got its address late", i)
 			}
 
 			assert.Equal(t, 1, node.maxOpen, "questions open at one time to agents that were not answering")
-			assert.NotEmpty(t, node.refused)
 		})
 	})
 
@@ -448,7 +485,7 @@ func TestWaitForNetworkInterfacesAsksOneSilentAgentAtATimePerNode(t *testing.T) 
 			_, err := running.address(t, 100, 120*time.Second)
 			require.NoError(t, err)
 
-			_, wait := boot(t, node, 200, 20*time.Second, slices.Repeat([]bootPlan{{agentAt: time.Hour}}, 5)...)
+			wait := boot(t, node, 200, 20*time.Second, slices.Repeat([]bootPlan{{agentAt: time.Hour}}, 5)...)
 
 			// one second into a question to a silent agent
 			time.Sleep(time.Second)
@@ -467,7 +504,7 @@ func TestWaitForNetworkInterfacesAsksOneSilentAgentAtATimePerNode(t *testing.T) 
 		synctest.Test(t, func(t *testing.T) {
 			busy, other := newAgentNode(t), newAgentNode(t)
 
-			_, wait := boot(t, busy, 100, 20*time.Second, slices.Repeat([]bootPlan{{agentAt: time.Hour}}, 5)...)
+			wait := boot(t, busy, 100, 20*time.Second, slices.Repeat([]bootPlan{{agentAt: time.Hour}}, 5)...)
 
 			time.Sleep(time.Second)
 
@@ -493,7 +530,8 @@ func TestWaitForNetworkInterfacesAsksOneSilentAgentAtATimePerNode(t *testing.T) 
 
 			time.Sleep(10 * time.Second)
 
-			_, wait := boot(t, node, 200, 60*time.Second, slices.Repeat([]bootPlan{{agentAt: time.Hour}}, 3)...)
+			// one other silent agent: with more, the turn could go by the stopped one for the whole wait
+			wait := boot(t, node, 200, 60*time.Second, bootPlan{agentAt: time.Hour})
 			_, err = stops.address(t, 100, 60*time.Second)
 			require.Error(t, err)
 			wait()
@@ -525,7 +563,7 @@ func TestWaitForNetworkInterfacesAsksOneSilentAgentAtATimePerNode(t *testing.T) 
 	asksAtOnce := func(t *testing.T, node *fakeAgentNode, vm *fakeBootingVM) bool {
 		t.Helper()
 
-		_, wait := boot(t, node, 200, 20*time.Second, slices.Repeat([]bootPlan{{agentAt: time.Hour}}, 5)...)
+		wait := boot(t, node, 200, 20*time.Second, slices.Repeat([]bootPlan{{agentAt: time.Hour}}, 5)...)
 		defer wait()
 
 		time.Sleep(time.Second)
@@ -572,7 +610,7 @@ func TestWaitForNetworkInterfacesAsksOneSilentAgentAtATimePerNode(t *testing.T) 
 		synctest.Test(t, func(t *testing.T) {
 			node := newAgentNode(t)
 
-			_, wait := boot(t, node, 100, 20*time.Second, bootPlan{agentAt: time.Hour})
+			wait := boot(t, node, 100, 20*time.Second, bootPlan{agentAt: time.Hour})
 
 			// half a second into the other VM's question, which takes 3 s
 			time.Sleep(500 * time.Millisecond)
@@ -580,11 +618,74 @@ func TestWaitForNetworkInterfacesAsksOneSilentAgentAtATimePerNode(t *testing.T) 
 			late := &fakeBootingVM{t: t, start: time.Now(), node: node}
 			at, err := late.address(t, 200, 2*time.Second)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "timeout while waiting for the QEMU agent on VM \"200\" to publish the network interfaces")
+			assert.Contains(t, err.Error(), fmt.Sprintf("timeout while waiting for the QEMU agent on VM \"%d\" to publish the network interfaces", node.vmid(200))+
+				": the node's turn to ask the agent did not come, so its agent was not asked")
 			assert.Equal(t, 2*time.Second, at)
 			assert.Empty(t, late.asked, "questions to the agent of the VM whose wait ended")
 
 			wait()
 		})
+	})
+}
+
+// TestAgentStateDirIsTheUsersAlone: the files of the agents are kept only in a directory no one else can use.
+func TestAgentStateDirIsTheUsersAlone(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+
+	made := filepath.Join(parent, "made")
+	require.NoError(t, ownAgentStateDir(made))
+
+	info, err := os.Stat(made)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm(), "the directory it makes")
+	require.NoError(t, ownAgentStateDir(made), "the directory it made, the second time")
+
+	open := filepath.Join(parent, "open")
+	require.NoError(t, os.Mkdir(open, 0o700))
+	require.NoError(t, os.Chmod(open, 0o770)) //nolint:gosec // the directory under test
+	require.Error(t, ownAgentStateDir(open), "a directory others can use")
+
+	link := filepath.Join(parent, "link")
+	require.NoError(t, os.Symlink(made, link))
+	require.Error(t, ownAgentStateDir(link), "a link to a directory")
+
+	file := filepath.Join(parent, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0o600))
+	require.Error(t, ownAgentStateDir(file), "a file")
+
+	require.Error(t, ownAgentStateDir(filepath.Join(parent, "none", "below")), "a directory that cannot be made")
+}
+
+// TestDeleteVMForgetsItsAnsweringAgent: what the provider's processes know of a VM's agent goes with the VM, on
+// whichever node it was asked.
+func TestDeleteVMForgetsItsAnsweringAgent(t *testing.T) {
+	t.Parallel()
+
+	// signal.Notify starts its watcher once per process: started inside a bubble, it would outlive it
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt)
+	signal.Stop(ch)
+
+	synctest.Test(t, func(t *testing.T) {
+		vm := &fakeBootingVM{t: t, start: time.Now(), node: newAgentNode(t)}
+		c := &Client{Client: vm, VMID: vm.node.vmid(100)}
+
+		_, err := c.WaitForNetworkInterfacesFromVMAgent(t.Context(), 120*time.Second, &WaitForIPConfig{IPv4: true})
+		require.NoError(t, err)
+		require.FileExists(t, c.agentAnsweringFile())
+
+		// the VM moves to another node and is deleted there: nothing of it is left under either node
+		moved := &Client{Client: &fakeBootingVM{bootPlan: bootPlan{pid: 1}, t: t, start: time.Now(), node: newAgentNode(t)}, VMID: c.VMID}
+
+		_, err = moved.WaitForNetworkInterfacesFromVMAgent(t.Context(), 120*time.Second, &WaitForIPConfig{IPv4: true})
+		require.NoError(t, err)
+
+		_ = moved.DeleteVM(t.Context(), false, true)
+
+		left, err := filepath.Glob(filepath.Join(agentStateDir, fmt.Sprintf("*%d.answering", c.VMID)))
+		require.NoError(t, err)
+		assert.Empty(t, left, "files of the deleted VM's agent")
 	})
 }

@@ -141,6 +141,9 @@ func (c *Client) CreateVMAsync(ctx context.Context, d *CreateRequestBody) (*stri
 
 // DeleteVM deletes a virtual machine.
 func (c *Client) DeleteVM(ctx context.Context, purge bool, destroyUnreferencedDisks bool) tasks.TaskResult {
+	// what the provider's processes know of the VM's agent goes with the VM
+	_ = os.Remove(c.agentAnsweringFile())
+
 	purgeValue := 0
 	if purge {
 		purgeValue = 1
@@ -754,6 +757,8 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 		statusErr error
 		// qemu is the process the VM ran as when its status was read, 0 if the status did not say
 		qemu int
+		// asked is whether the agent got a question
+		asked bool
 	)
 
 	err := op.DoPoll(ctxWithTimeout, func() error {
@@ -781,6 +786,8 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 		}
 
 		data, err := c.askAgentInTurn(ctxWithTimeout, qemu)
+		asked = asked || !errors.Is(err, errAgentTurn)
+
 		if err != nil {
 			if httpError, ok := errors.AsType[*api.HTTPError](err); ok {
 				if httpError.Code == http.StatusForbidden {
@@ -825,7 +832,9 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 		unasked := ""
 
 		switch {
+		case guestSent && asked:
 		case guestSent:
+			unasked = ": " + errAgentTurn.Error() + ", so its agent was not asked"
 		case statusErr != nil:
 			unasked = fmt.Sprintf(": its status could not be read, so its agent was not asked: %v", statusErr)
 		default:
@@ -848,14 +857,15 @@ func (c *Client) WaitForNetworkInterfacesFromVMAgent(
 // guestHasSent tells whether the guest has sent anything through its network devices, read from the VM's status,
 // which Proxmox takes from the host without the agent. Until then the guest's network is not up and neither is its
 // agent, and each question to the agent holds one of the node's API workers for the 3 seconds Proxmox waits on its
-// ping. A VM with no network device on the host has nothing to read, and the agent is asked at once. pid is the
-// process the VM runs as, 0 if the status does not say.
-func (c *Client) guestHasSent(ctx context.Context) (sent bool, pid int, err error) {
+// ping. A VM with no network device on the host has nothing to read, and the agent is asked at once. The second
+// result is the process the VM runs as, 0 if the status does not say.
+func (c *Client) guestHasSent(ctx context.Context) (bool, int, error) {
 	status, err := c.GetVMStatus(ctx)
 	if err != nil {
 		return false, 0, err
 	}
 
+	pid := 0
 	if status.PID != nil {
 		pid = *status.PID
 	}
@@ -868,52 +878,62 @@ func (c *Client) guestHasSent(ctx context.Context) (sent bool, pid int, err erro
 }
 
 // Proxmox pings an agent for 3 seconds before it says that it is not running, and holds one of the node's API
-// workers for that time. A node has three. So the processes of this provider on one machine have at most one
-// question open per node to an agent that is not answering: an agent is asked in the node's turn, unless it answered
-// its last question to the VM's present QEMU process. A VM that was started again, or another VM on the same VMID,
-// runs as another process, and its agent is asked in turn.
+// workers for that time. A node has three. So the processes of this provider that one user runs on one machine have
+// at most one question open per node to an agent that is not answering: an agent is asked in the node's turn, unless
+// it answered its last question to the VM's present QEMU process. A VM that was started again, or another VM on the
+// same VMID, runs as another process, and its agent is asked in turn.
 //
 // Both are files in agentStateDir, because every operation on a resource may run in a provider process of its own:
 // the turn is a lock on the node's file, which ends with its holder, and an agent that answers is a file of its VM
-// that holds the QEMU process. Where the files cannot be used, the agent is asked without a turn.
+// that holds the QEMU process. Where the files cannot be used, the agents are asked without a turn.
 
-// agentStateDir is the directory of those files.
+// agentStateDir is the directory of those files, the user's alone (ownAgentStateDir).
 //
 //nolint:gochecknoglobals // tests keep their files apart
-var agentStateDir = filepath.Join(os.TempDir(), "terraform-provider-proxmox-agents")
+var agentStateDir = filepath.Join(os.TempDir(), "terraform-provider-proxmox-agents-"+strconv.Itoa(os.Getuid()))
 
 // agentTurnPoll is how often a wait looks whether the node's turn is free.
 const agentTurnPoll = 100 * time.Millisecond
 
-// agentStateFile is the file of a node's turn (kind "turn") or of a VM's answering agent (kind "answering").
-func agentStateFile(path, kind string) string {
-	return filepath.Join(agentStateDir, url.PathEscape(path)+"."+kind)
+// errAgentTurn is the end of a wait whose turn to ask had not come.
+var errAgentTurn = errors.New("the node's turn to ask the agent did not come")
+
+// agentAnsweringFile is the file of the VM's answering agent. A VMID is one VM in a Proxmox cluster, on whichever
+// node it runs.
+func (c *Client) agentAnsweringFile() string {
+	return filepath.Join(agentStateDir, strconv.Itoa(c.VMID)+".answering")
 }
 
-// takeAgentTurn waits for the node's turn and returns what gives it back. Its only error is the end of ctx.
+// noAgentTurn says, in the log, why the agents are asked without a turn.
+func noAgentTurn(ctx context.Context, err error) {
+	tflog.Warn(ctx, "the QEMU agents are asked without a turn per node", map[string]any{"error": err.Error()})
+}
+
+// takeAgentTurn waits for the node's turn and returns what gives it back. Its only error is errAgentTurn, when ctx
+// ends first. A turn that cannot be taken is no turn: the agent is asked as if it had come.
 func (c *Client) takeAgentTurn(ctx context.Context) (func(), error) {
 	noTurn := func() {}
 
-	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
-		return noTurn, nil //nolint:nilerr // no turn to take: ask as before
-	}
-
-	file, err := os.OpenFile(agentStateFile(c.basePath(), "turn"), os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := os.OpenFile(filepath.Join(agentStateDir, url.PathEscape(c.basePath())+".turn"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return noTurn, nil //nolint:nilerr // no turn to take: ask as before
+		noAgentTurn(ctx, err)
+		return noTurn, nil
 	}
 
 	for {
 		held, err := lockTurn(file)
+		if err != nil {
+			noAgentTurn(ctx, err)
+		}
+
 		if held || err != nil {
-			// an error is a turn that cannot be taken: ask as before
-			return func() { _ = file.Close() }, nil //nolint:nilerr
+			return func() { _ = file.Close() }, nil
 		}
 
 		select {
 		case <-ctx.Done():
 			_ = file.Close()
-			return noTurn, ctx.Err()
+			return noTurn, fmt.Errorf("%w: %w", errAgentTurn, ctx.Err())
 		case <-time.After(agentTurnPoll):
 		}
 	}
@@ -921,14 +941,19 @@ func (c *Client) takeAgentTurn(ctx context.Context) (func(), error) {
 
 // askAgentInTurn asks the VM's agent for its network interfaces, in the node's turn unless it answered its last
 // question to qemu, the process the VM runs as (0 if not known: in turn). A caller whose context ends while it
-// waits for the turn does not ask.
+// waits for the turn does not ask, and gets errAgentTurn.
 func (c *Client) askAgentInTurn(ctx context.Context, qemu int) (*GetQEMUNetworkInterfacesResponseData, error) {
-	answering := agentStateFile(c.ExpandPath(""), "answering")
+	if err := ownAgentStateDir(agentStateDir); err != nil {
+		noAgentTurn(ctx, err)
+		return c.GetVMNetworkInterfacesFromAgent(ctx)
+	}
+
+	answering := c.agentAnsweringFile()
 
 	if last, err := os.ReadFile(answering); qemu == 0 || err != nil || string(last) != strconv.Itoa(qemu) {
 		giveBack, err := c.takeAgentTurn(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("waiting for the turn to ask the QEMU agent on VM %d: %w", c.VMID, err)
+			return nil, fmt.Errorf("VM %d: %w", c.VMID, err)
 		}
 
 		defer giveBack()
@@ -940,8 +965,10 @@ func (c *Client) askAgentInTurn(ctx context.Context, qemu int) (*GetQEMUNetworkI
 		return nil, err
 	}
 
-	// not written: the agent is asked in turn again
-	_ = os.WriteFile(answering, []byte(strconv.Itoa(qemu)), 0o600)
+	if err := os.WriteFile(answering, []byte(strconv.Itoa(qemu)), 0o600); err != nil {
+		// not written: the agent is asked in turn again
+		tflog.Debug(ctx, "the QEMU agent's answer was not noted", map[string]any{"error": err.Error()})
+	}
 
 	return data, nil
 }
