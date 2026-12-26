@@ -100,6 +100,7 @@ func TestAgentTurnIsTheMachinesNotTheProcesss(t *testing.T) {
 	}
 
 	holder := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestAgentTurnIsTheMachinesNotTheProcesss$")
+
 	holder.Env = append(os.Environ(), agentTurnHolder+"="+agentStateDir)
 
 	out, err := holder.StdoutPipe()
@@ -242,6 +243,7 @@ func (f *fakeBootingVM) DoRequest(ctx context.Context, method, path string, _, r
 		if !f.noPID {
 			status["pid"] = 4000 + f.pid
 		}
+
 		if !f.noNICs {
 			status["nics"] = map[string]any{"tap100i0": map[string]any{"netin": 0, "netout": sent}}
 		}
@@ -644,7 +646,7 @@ func TestAgentStateDirIsTheUsersAlone(t *testing.T) {
 
 	open := filepath.Join(parent, "open")
 	require.NoError(t, os.Mkdir(open, 0o700))
-	require.NoError(t, os.Chmod(open, 0o770)) //nolint:gosec // the directory under test
+	require.NoError(t, os.Chmod(open, 0o770))
 	require.Error(t, ownAgentStateDir(open), "a directory others can use")
 
 	link := filepath.Join(parent, "link")
@@ -684,8 +686,10 @@ func TestDeleteVMForgetsItsAnsweringAgent(t *testing.T) {
 
 		_ = moved.DeleteVM(t.Context(), false, true)
 
-		left, err := filepath.Glob(filepath.Join(agentStateDir, fmt.Sprintf("*%d.answering", c.VMID)))
+		// under any name that ends in its VMID, and is not the file of another VM's longer one
+		left, err := filepath.Glob(filepath.Join(agentStateDir, fmt.Sprintf("*[!0-9]%d.answering", c.VMID)))
 		require.NoError(t, err)
 		assert.Empty(t, left, "files of the deleted VM's agent")
+		assert.NoFileExists(t, c.agentAnsweringFile())
 	})
 }

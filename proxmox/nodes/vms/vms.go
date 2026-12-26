@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -890,7 +891,7 @@ func (c *Client) guestHasSent(ctx context.Context) (bool, int, error) {
 // agentStateDir is the directory of those files, the user's alone (ownAgentStateDir).
 //
 //nolint:gochecknoglobals // tests keep their files apart
-var agentStateDir = filepath.Join(os.TempDir(), "terraform-provider-proxmox-agents-"+strconv.Itoa(os.Getuid()))
+var agentStateDir = filepath.Join(os.TempDir(), "terraform-provider-proxmox-agents-"+strconv.Itoa(os.Geteuid()))
 
 // agentTurnPoll is how often a wait looks whether the node's turn is free.
 const agentTurnPoll = 100 * time.Millisecond
@@ -904,9 +905,21 @@ func (c *Client) agentAnsweringFile() string {
 	return filepath.Join(agentStateDir, strconv.Itoa(c.VMID)+".answering")
 }
 
-// noAgentTurn says, in the log, why the agents are asked without a turn.
+// agentTurnWarned is whether this process has said why it asks without a turn.
+//
+//nolint:gochecknoglobals // once per process
+var agentTurnWarned sync.Once
+
+// noAgentTurn says, in the log and once, why the agents are asked without a turn. A system without a turn says
+// nothing: it never has one.
 func noAgentTurn(ctx context.Context, err error) {
-	tflog.Warn(ctx, "the QEMU agents are asked without a turn per node", map[string]any{"error": err.Error()})
+	if errors.Is(err, errors.ErrUnsupported) {
+		return
+	}
+
+	agentTurnWarned.Do(func() {
+		tflog.Warn(ctx, "the QEMU agents are asked without a turn per node", map[string]any{"error": err.Error()})
+	})
 }
 
 // takeAgentTurn waits for the node's turn and returns what gives it back. Its only error is errAgentTurn, when ctx
@@ -927,7 +940,7 @@ func (c *Client) takeAgentTurn(ctx context.Context) (func(), error) {
 		}
 
 		if held || err != nil {
-			return func() { _ = file.Close() }, nil
+			return func() { _ = file.Close() }, nil //nolint:nilerr // a turn that cannot be taken is no turn
 		}
 
 		select {
