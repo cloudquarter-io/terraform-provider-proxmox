@@ -687,7 +687,7 @@ func TestDeleteVMForgetsItsAnsweringAgent(t *testing.T) {
 		_ = moved.DeleteVM(t.Context(), false, true)
 
 		// under any name that ends in its VMID, and is not the file of another VM's longer one
-		left, err := filepath.Glob(filepath.Join(agentStateDir, fmt.Sprintf("*[!0-9]%d.answering", c.VMID)))
+		left, err := filepath.Glob(filepath.Join(agentStateDir, fmt.Sprintf("*[^0-9]%d.answering", c.VMID)))
 		require.NoError(t, err)
 		assert.Empty(t, left, "files of the deleted VM's agent")
 		assert.NoFileExists(t, c.agentAnsweringFile())
